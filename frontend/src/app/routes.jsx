@@ -23,6 +23,7 @@ import LecturerAttendance from '../pages/lecturer/LecturerAttendance.jsx'
 import StudentSettings from '../pages/student/StudentSettings.jsx'
 import LecturerSettings from '../pages/lecturer/LecturerSettings.jsx'
 import LecturerReports from '../pages/lecturer/LecturerReports.jsx'
+import LecturerReportsHub from '../pages/lecturer/LecturerReportsHub.jsx'
 import LecturerMarks from '../pages/lecturer/LecturerMarks.jsx'
 import LecturerTimetable from '../pages/lecturer/LecturerTimetable.jsx'
 import StudentTimetable from '../pages/student/StudentTimetable.jsx'
@@ -49,7 +50,7 @@ const LECTURER_ROUTES = [
   ['marks', 'Marks & Assessment', 'Phase 5'], ['courses/:courseId/marks', 'Marks Management', 'Phase 5'],
   ['announcements', 'Announcements', 'Phase 7'],
   ['courses/:courseId/announcements', 'Announcements', 'Phase 7'],
-  ['courses/:courseId/reports', 'Reports', 'Phase 8'], ['notifications', 'Notifications', 'Phase 7'],
+  ['reports', 'Academic Reports', 'Phase 8'], ['reports/:courseId', 'Reports', 'Phase 8'], ['courses/:courseId/reports', 'Reports', 'Phase 8'], ['notifications', 'Notifications', 'Phase 7'],
   ['timetable', 'Timetable', 'Phase 8'], ['profile', 'Profile', 'Phase 1'], ['settings', 'Settings', 'Phase 1'],
 ]
 
@@ -90,7 +91,8 @@ const PAGES = {
   'lecturer:courses/:courseId/attendance': <LecturerAttendance />,
   'lecturer:settings': <LecturerSettings />,
   'lecturer:profile': <LecturerSettings />,
-  'lecturer:reports': <LecturerReports />,
+  'lecturer:reports': <LecturerReportsHub />,
+  'lecturer:reports/:courseId': <LecturerReports />,
   'lecturer:courses/:courseId/reports': <LecturerReports />,
   
 }

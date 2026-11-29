@@ -46,6 +46,8 @@ function renderShell(role, path) {
             <Route path="courses" element={<p>courses body</p>} />
             <Route path="assignments" element={<p>assignments body</p>} />
             <Route path="assignments/:assignmentId/submissions" element={<p>grading body</p>} />
+            <Route path="reports" element={<p>reports body</p>} />
+            <Route path="reports/:courseId" element={<p>unit reports body</p>} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -153,3 +155,15 @@ test('lights up Assignments & Grading on the lecturer assignments page', () => {
     renderShell('lecturer', '/lecturer/assignments/a1/submissions')
     expect(screen.getByRole('link', { name: 'Assignments & Grading' })).toHaveAttribute('aria-current', 'page')
     })
+
+test('Academic Reports opens the all-units page and stays lit on a single unit report', () => {
+  auth.user = LECTURER
+  mockApi({ notifications: [] })
+  const first = renderShell('lecturer', '/lecturer/reports')
+  const link = screen.getByRole('link', { name: 'Academic Reports' })
+  expect(link).toHaveAttribute('href', '/lecturer/reports')
+  expect(link).toHaveAttribute('aria-current', 'page')
+  first.unmount()
+  renderShell('lecturer', '/lecturer/reports/c1')
+  expect(screen.getByRole('link', { name: 'Academic Reports' })).toHaveAttribute('aria-current', 'page')
+})
