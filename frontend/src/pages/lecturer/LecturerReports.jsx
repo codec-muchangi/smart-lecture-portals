@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../services/apiClient.js'
@@ -15,371 +15,297 @@ import {
   useCourseFonts,
 } from '../../components/courseKit.jsx'
 import { formatSemester, sentenceCase, toList } from '../../utils/format.js'
+import {
+  ATTENDANCE_MIN,
+  attendanceKey,
+  downloadText,
+  fullDay,
+  isNotReady,
+  num,
+  PASS_PERCENT,
+  pctText,
+  performanceKey,
+  pickList,
+  readAssessment,
+  readAssignment,
+  readAttendance,
+  readPerformance,
+  readSession,
+  standingOf,
+  submissionsKey,
+  toCsv,
+} from '../../utils/reports.js'
 
 /*
- * Smart Lecture Portal: lecturer Academic Reports & Cohort Analytics
+ * Smart Lecture Portal: lecturer Course Academic Report & Performance Ledger
  * Place at: src/pages/lecturer/LecturerReports.jsx
  *
  * Routes (see routes.jsx):
- *   /lecturer/reports                    the first course you teach
- *   /lecturer/courses/:courseId/reports  that course
+ *   /lecturer/reports/:courseId          one unit in full (the all-units page is LecturerReportsHub.jsx)
+ *   /lecturer/courses/:courseId/reports  the same unit, reached from My Courses
+ *   Without a course id the first course you teach is shown.
  *
  * - Renders inside AppShell, which already draws the sidebar and top bar.
- * - Built on the contract in docs/API.md (Dashboards & reports) and docs/FRONTEND.md (Reports):
- *     GET /courses                                    assigned courses
- *     GET /courses/{id}                               enrolled_count, credit_hours, status
- *     GET /courses/{id}/reports/attendance            per-student totals and per-session counts
- *     GET /courses/{id}/reports/performance           per-assessment stats and per-student weighted totals
- *     GET /courses/{id}/reports/submissions           per-assignment submitted / late / graded / missing counts
- * - Assumed shapes (the docs name the contents, not the keys; the page accepts the usual spellings):
- *     attendance   { students: [{ student_id, full_name, registration_number, present, late, absent, excused }],
- *                    sessions: [{ id, session_date, topic, present, late, absent, excused }] }
- *     performance  { students: [{ student_id, full_name, registration_number, weighted_total, weight_covered }],
- *                    assessments: [{ id, name, type, max_marks, weight, marks_entered, mean, min, max }] }
- *     submissions  { assignments: [{ id, title, due_at, max_marks, total, submitted, late, graded, missing }] }
- * - The report backend arrives in Phase 8. Until the server answers, the page says so plainly and shows no
- *   figures. It never invents students, grades, syllabus progress or "verified" claims.
- * - Everything on the page is worked out from the rows the server returned, so the totals reconcile with
- *   the tables: attendance follows db/migrations/0002_views.sql (attended = present + late, counted =
- *   present + late + absent, excused not counted); a student's weighted result is weighted_total as a
- *   percentage of weight_covered (the weight marked so far). ATTENDANCE_MIN and PASS_PERCENT are the
- *   portal's reference thresholds; change those two constants if the institution's policy differs.
- * - The API has no letter grades, credit-hour progress, syllabus completion, disputes, audit hashes, PDF
- *   export or messaging, so none are drawn. "Export CSV" builds the table you are looking at in the browser.
+ * - Reads the report contract in docs/API.md (Dashboards & reports), real field names in
+ *   backend/app/schemas/report.py:
+ *     GET /courses                                              assigned courses
+ *     GET /courses/{id}                                         enrolled_count, credit_hours, status
+ *     GET /courses/{id}/reports/attendance|performance|submissions
+ *     the same three with ?student_id=...                       only when you press Inspect on a student
+ * - Three views: 1. Attendance Summary (per student), 2. Assignment & Submissions (per assignment) and
+ *   3. Assessment & Marks Ledger (per assessment and per student). "Inspect" opens a drawer with that one
+ *   student's attendance, submissions and marks.
+ * - Until the server answers, the page says so plainly and shows no figures. It never invents students,
+ *   grades, letter grades, file hashes or "verified" claims. Everything is worked out from the rows the
+ *   server returned, so totals reconcile with the tables. ATTENDANCE_MIN (75%) and PASS_PERCENT (50% of the
+ *   weight marked so far) live in utils/reports.js.
+ * - "PDF Report" opens the browser print dialog (choose Save as PDF); the page has print styles.
  */
 
-const NOT_READY = [404, 405, 501]
-const ATTENDANCE_MIN = 75
-const PASS_PERCENT = 50
-const PAGE_SIZE = 8
+const PAGE_SIZE = 10
 const TABS = [
-  { id: 'overview', label: 'Performance overview', icon: 'dashboard_customize' },
-  { id: 'attendance', label: 'Attendance summary', icon: 'calendar_month' },
-  { id: 'submissions', label: 'Assignment submissions', icon: 'folder_shared' },
-  { id: 'marks', label: 'Assessment & marks', icon: 'grading' },
+  { id: 'attendance', label: 'Attendance Summary', short: '1. Attendance Summary', code: 'FR-REP-01', icon: 'fact_check' },
+  { id: 'submissions', label: 'Assignment & Submissions', short: '2. Assignment & Submissions', code: 'FR-REP-02', icon: 'assignment' },
+  { id: 'marks', label: 'Assessment & Marks Ledger', short: '3. Assessment & Marks Ledger', code: 'FR-REP-03', icon: 'grade' },
 ]
-const BANDS = [
-  { id: 'a', label: '80% – 100%', test: (p) => p >= 80 },
-  { id: 'b', label: '70% – 79%', test: (p) => p >= 70 && p < 80 },
-  { id: 'c', label: '60% – 69%', test: (p) => p >= 60 && p < 70 },
-  { id: 'd', label: '50% – 59%', test: (p) => p >= 50 && p < 60 },
-  { id: 'f', label: 'Below 50%', test: (p) => p < 50 },
-]
-const RISKS = [
-  { id: 'all', label: 'All standings' },
-  { id: 'risk', label: 'Needs attention' },
-  { id: 'good', label: 'Good standing' },
-]
-const SORTS = [
-  { id: 'name', label: 'Sort: Name (A–Z)' },
-  { id: 'result', label: 'Sort: Weighted result (high to low)' },
-  { id: 'attendance', label: 'Sort: Attendance (lowest first)' },
-]
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 const courseKey = (courseId) => ['course', courseId]
-const attendanceKey = (courseId) => ['attendance-report', courseId]
-const performanceKey = (courseId) => ['performance-report', courseId]
-const submissionsKey = (courseId) => ['submissions-report', courseId]
-const isNotReady = (error) => NOT_READY.includes(error?.status)
+const cycleOf = (course) => [course?.academic_year, formatSemester(course?.semester)].filter(Boolean).join(' • ') || 'No term set'
+
+function agoText(from, now) {
+  const seconds = Math.max(0, Math.round((now - from) / 1000))
+  if (seconds < 45) return 'just now'
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes}m ago`
+  return `${Math.round(minutes / 60)}h ago`
+}
+
+function eligibilityOf(attendance) {
+  if (!attendance || attendance.pct === null || !(attendance.counted > 0)) return { label: 'No records', tone: 'none' }
+  if (attendance.pct < ATTENDANCE_MIN) return { label: `Below ${ATTENDANCE_MIN}%`, tone: 'risk' }
+  if (attendance.pct >= 100) return { label: 'Perfect', tone: 'ok' }
+  if (attendance.pct >= 90) return { label: 'Exemplary', tone: 'ok' }
+  return { label: 'Good standing', tone: 'neutral' }
+}
+
+function publishOf(performance) {
+  if (!performance || performance.covered === null || !(performance.covered > 0)) return { label: 'No marks yet', tone: 'none' }
+  if (performance.published === null) return { label: 'Marked', tone: 'neutral' }
+  if (performance.published >= performance.covered) return { label: 'Published', tone: 'ok' }
+  if (performance.published > 0) return { label: 'Partly published', tone: 'warn' }
+  return { label: 'Draft (hidden)', tone: 'warn' }
+}
+
+const belowAttendance = (student) => Boolean(student.attendance && student.attendance.counted > 0 && student.attendance.pct !== null && student.attendance.pct < ATTENDANCE_MIN)
+const byPercentDesc = (pick) => (a, b) => (pick(b) ?? -1) - (pick(a) ?? -1) || String(a.name).localeCompare(String(b.name))
 
 const REPORT_STYLES = `
-.slpr-topbar { display: flex; flex-direction: column; gap: 0.75rem; }
-.slpr-crumb-code { font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-weight: 700; color: var(--primary); overflow-wrap: anywhere; }
-.slpr-scope { display: flex; gap: 0.5rem; overflow-x: auto; padding-bottom: 4px; }
-.slpr-scope-btn { display: inline-flex; align-items: center; gap: 0.5rem; flex: 0 0 auto; padding: 8px 18px; border: 0; border-radius: 999px; background: var(--surface-low); color: var(--on-surface); font-size: 12px; line-height: 18px; font-weight: 700; cursor: pointer; white-space: nowrap; }
-.slpr-scope-btn:hover { background: var(--surface-mid); }
-.slpr-scope-btn.is-active { background: var(--primary-container); color: var(--on-primary-container); box-shadow: 0 2px 8px rgba(193, 74, 56, 0.2); }
-.slpr-scope-btn i { width: 8px; height: 8px; border-radius: 999px; background: #fff; }
-.slpr-hero { display: flex; flex-direction: column; gap: 0.75rem; padding: 1.5rem; }
-.slpr-title { font-size: 24px; line-height: 32px; font-weight: 800; letter-spacing: -0.02em; overflow-wrap: anywhere; }
-.slpr-badges { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.slpr-badge { display: inline-flex; align-items: center; gap: 0.375rem; padding: 3px 10px; border-radius: 999px; background: var(--surface-high); color: var(--on-surface-variant); font-size: 11px; line-height: 16px; font-weight: 700; }
-.slpr-badge.is-ok { background: var(--ok-bg); color: var(--ok); }
-.slpr-badge.is-warm { background: var(--primary-fixed); color: var(--on-primary-fixed); }
-.slpr-badge i { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
-.slpr-facts { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin: 0; padding: 0; list-style: none; font-size: 11px; line-height: 16px; font-weight: 600; color: var(--on-surface-variant); }
-.slpr-facts strong { color: var(--on-surface); }
-.slpr-facts li + li::before { content: '•'; margin-right: 0.75rem; color: var(--outline); }
-.slpr-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
-.slpr-card { display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; padding: 1.25rem; overflow: hidden; }
-.slpr-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.5rem; }
-.slpr-eyebrow { font-size: 11px; line-height: 14px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--on-surface-variant); }
-.slpr-icon { width: 32px; height: 32px; border-radius: 10px; background: var(--surface-low); color: var(--primary); display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
-.slpr-big { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.5rem; }
-.slpr-big strong { font-size: 36px; line-height: 40px; font-weight: 800; letter-spacing: -0.025em; }
-.slpr-big span { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--on-surface-variant); }
-.slpr-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 11px; line-height: 16px; font-weight: 700; white-space: nowrap; }
-.slpr-chip.is-warn { background: var(--warn-bg); color: var(--warn); }
-.slpr-chip.is-risk { background: var(--error-container); color: var(--on-error-container); }
-.slpr-bar { height: 6px; border-radius: 999px; background: var(--surface-high); overflow: hidden; }
-.slpr-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--primary); transition: width 0.4s; }
-.slpr-bar.is-ok > span { background: var(--ok); }
-.slpr-bar.is-low > span { background: var(--tertiary); }
-.slpr-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 0.75rem; font-size: 12px; line-height: 16px; color: var(--on-surface-variant); }
-.slpr-foot strong { font-weight: 700; }
-.slpr-foot .is-ok { color: var(--ok); }
-.slpr-foot .is-risk { color: var(--error); }
-.slpr-spark { display: flex; align-items: flex-end; gap: 4px; height: 28px; }
-.slpr-spark span { flex: 1 1 0; min-height: 3px; border-radius: 3px 3px 0 0; background: var(--primary-container); opacity: 0.55; }
-.slpr-spark span.is-f { background: var(--error); opacity: 0.8; }
-.slpr-tabs { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem; background: var(--surface-low); }
-.slpr-tablist { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
-.slpr-tab { display: inline-flex; align-items: center; gap: 0.5rem; flex: 0 0 auto; padding: 9px 16px; border: 0; border-radius: 12px; background: transparent; color: var(--on-surface-variant); font-size: 13px; line-height: 18px; font-weight: 600; cursor: pointer; white-space: nowrap; }
-.slpr-tab:hover { background: var(--surface-high); color: var(--on-surface); }
-.slpr-tab.is-active { background: var(--surface-lowest); color: var(--primary); font-weight: 700; box-shadow: 0 1px 2px rgba(30, 26, 35, 0.12); }
-.slpr-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.5rem; padding: 0.75rem; background: var(--surface-low); align-items: center; }
-.slpr-filters .slpc-search { height: 40px; border-radius: 12px; background: var(--surface-lowest); }
-.slpr-filters .slpc-select { height: 40px; border-radius: 12px; background: var(--surface-lowest); width: 100%; min-width: 0; }
-.slpr-reset { width: 40px; height: 40px; border: 0; border-radius: 12px; background: var(--surface-lowest); color: var(--on-surface-variant); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
-.slpr-reset:hover { background: var(--surface-high); color: var(--on-surface); }
-.slpr-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; align-items: start; }
-.slpr-col { display: flex; flex-direction: column; gap: 1.25rem; min-width: 0; }
-.slpr-panel { display: flex; flex-direction: column; gap: 1rem; padding: 1.5rem; min-width: 0; }
-.slpr-panel-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
-.slpr-h { font-size: 17px; line-height: 24px; font-weight: 700; letter-spacing: -0.005em; }
-.slpr-sub { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--on-surface-variant); overflow-wrap: anywhere; }
-.slpr-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; font-size: 11px; font-weight: 600; color: var(--on-surface-variant); }
-.slpr-legend span { display: inline-flex; align-items: center; gap: 0.375rem; }
-.slpr-legend i { width: 10px; height: 10px; border-radius: 3px; background: var(--ok); }
-.slpr-legend i.is-risk { background: var(--error); }
-.slpr-hist { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.5rem; align-items: end; }
-.slpr-band { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; padding: 0.625rem 0.375rem; border-radius: 12px; background: var(--surface-low); text-align: center; }
-.slpr-band.is-f { background: rgba(255, 218, 214, 0.45); }
-.slpr-band strong { font-size: 18px; line-height: 24px; font-weight: 800; }
-.slpr-band-track { display: flex; align-items: flex-end; height: 96px; }
-.slpr-band-fill { width: 100%; border-radius: 8px 8px 0 0; background: var(--ok); min-height: 4px; transition: height 0.4s; }
-.slpr-band.is-b .slpr-band-fill { background: #5b9e86; }
-.slpr-band.is-c .slpr-band-fill { background: #c28a3a; }
-.slpr-band.is-d .slpr-band-fill { background: #b2563e; }
-.slpr-band.is-f .slpr-band-fill { background: var(--error); }
-.slpr-band span { font-size: 10px; line-height: 14px; font-weight: 600; color: var(--on-surface-variant); }
-.slpr-band span.is-range { font-size: 11px; font-weight: 700; color: var(--on-surface); }
-.slpr-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.875rem 1rem; border-radius: 12px; background: var(--error-container); color: var(--on-error-container); }
-.slpr-banner-main { display: flex; align-items: flex-start; gap: 0.625rem; min-width: 0; font-size: 13px; line-height: 18px; }
-.slpr-banner-main strong { display: block; font-weight: 700; }
-.slpr-banner-main span:last-child { overflow-wrap: anywhere; }
-.slpr-table-wrap { overflow-x: auto; border-radius: 12px; }
-.slpr-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 18px; }
-.slpr-table th { padding: 10px 12px; background: var(--surface-low); color: var(--on-surface-variant); font-size: 11px; line-height: 14px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; text-align: left; white-space: nowrap; }
-.slpr-table td { padding: 12px; vertical-align: middle; border-top: 1px solid var(--surface-mid); }
-.slpr-table tr.is-selected td { background: var(--surface-low); }
-.slpr-person { display: flex; align-items: center; gap: 0.625rem; min-width: 0; }
-.slpr-avatar { width: 34px; height: 34px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; font-size: 12px; font-weight: 800; background: var(--primary-fixed); color: var(--primary); }
-.slpr-avatar.is-t1 { background: var(--secondary-container); color: var(--on-secondary-container); }
-.slpr-avatar.is-t2 { background: var(--tertiary-fixed); color: var(--on-tertiary-fixed); }
-.slpr-avatar.is-risk { background: var(--error); color: #fff; }
-.slpr-name { font-weight: 700; overflow-wrap: anywhere; }
-.slpr-reg { display: block; font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 11px; line-height: 16px; color: var(--outline); overflow-wrap: anywhere; }
-.slpr-mono { font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
-.slpr-ok { color: var(--ok); font-weight: 700; }
-.slpr-bad { color: var(--error); font-weight: 700; }
-.slpr-stand { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); font-size: 11px; line-height: 16px; font-weight: 700; white-space: nowrap; }
-.slpr-stand.is-warn { background: var(--warn-bg); color: var(--warn); }
-.slpr-stand.is-risk { background: var(--error-container); color: var(--on-error-container); }
-.slpr-stand.is-none { background: var(--surface-high); color: var(--on-surface-variant); }
-.slpr-act { height: 30px; padding: 0 12px; border: 0; border-radius: 999px; background: var(--surface-high); color: var(--on-surface); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
-.slpr-act:hover { background: var(--surface-highest); }
-.slpr-act.is-active { background: var(--primary-container); color: var(--on-primary-container); }
-.slpr-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 12px; color: var(--on-surface-variant); }
-.slpr-sessions { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 0.5rem; margin: 0; padding: 0; list-style: none; }
-.slpr-session { display: flex; flex-direction: column; gap: 2px; padding: 0.625rem 0.75rem; border-radius: 12px; background: var(--surface-low); min-width: 0; }
-.slpr-session strong { font-size: 11px; line-height: 14px; font-weight: 700; color: var(--on-surface-variant); }
-.slpr-session b { font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 14px; line-height: 20px; }
-.slpr-session span { font-size: 10px; line-height: 14px; color: var(--ok); font-weight: 600; }
-.slpr-session.is-low span { color: var(--error); }
-.slpr-session .slpr-bar { margin-top: 4px; }
-.slpr-side { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
-.slpr-dossier { display: flex; flex-direction: column; gap: 1rem; }
-.slpr-dossier-who { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
-.slpr-dossier-who .slpr-avatar { width: 52px; height: 52px; font-size: 17px; background: var(--primary); color: var(--on-primary); }
-.slpr-dossier-who h3 { font-size: 18px; line-height: 24px; font-weight: 800; overflow-wrap: anywhere; }
-.slpr-ringrow { display: flex; align-items: center; gap: 1rem; padding: 0.875rem; border-radius: 16px; background: var(--surface-low); }
-.slpr-ring { position: relative; width: 80px; height: 80px; flex: 0 0 auto; }
-.slpr-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); display: block; }
-.slpr-ring-track { stroke: var(--surface-high); }
-.slpr-ring-fill { stroke: var(--primary); stroke-linecap: round; }
-.slpr-ring-fill.is-low { stroke: var(--error); }
-.slpr-ring-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 800; letter-spacing: -0.02em; }
-.slpr-rows { display: flex; flex-direction: column; gap: 0.5rem; margin: 0; padding: 0; list-style: none; }
-.slpr-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.625rem 0.75rem; border-radius: 12px; background: var(--surface-low); font-size: 13px; line-height: 18px; }
-.slpr-row span:first-child { display: inline-flex; align-items: center; gap: 0.5rem; min-width: 0; }
-.slpr-row .material-symbols-outlined { color: var(--primary); }
-.slpr-row b { font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 12px; white-space: nowrap; }
-.slpr-callout { display: flex; align-items: flex-start; gap: 0.625rem; padding: 0.75rem; border-radius: 12px; background: var(--ok-bg); color: var(--ok); font-size: 13px; line-height: 18px; }
-.slpr-callout strong { display: block; font-weight: 700; }
-.slpr-callout.is-warn { background: var(--warn-bg); color: var(--warn); }
-.slpr-callout.is-risk { background: var(--error-container); color: var(--on-error-container); }
-.slpr-note { display: flex; align-items: flex-start; gap: 0.5rem; font-size: 12px; line-height: 18px; color: var(--on-surface-variant); }
-.slpr-note .material-symbols-outlined { color: var(--outline); }
+.slpl-top { display: flex; flex-direction: column; gap: 0.75rem; }
+.slpl-head { display: flex; flex-direction: column; gap: 1rem; }
+.slpl-title-block { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.slpl-title { font-size: 24px; line-height: 32px; font-weight: 700; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+.slpl-badges { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.slpl-badge { display: inline-flex; align-items: center; gap: 0.375rem; padding: 3px 10px; border-radius: 999px; background: var(--surface-high); color: var(--on-surface-variant); font-size: 11px; line-height: 16px; font-weight: 700; }
+.slpl-badge.is-ok { background: var(--ok-bg); color: var(--ok); }
+.slpl-badge.is-code { background: var(--primary-fixed); color: var(--on-primary-fixed); font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; }
+.slpl-badge i { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
+.slpl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.slpl-sync { display: inline-flex; align-items: center; gap: 0.375rem; padding: 6px 12px; border-radius: 999px; background: var(--surface-high); color: var(--on-surface-variant); font-size: 11px; line-height: 14px; font-weight: 600; white-space: nowrap; }
+.slpl-sync strong { color: var(--on-surface); font-weight: 700; }
+.slpl-sync .material-symbols-outlined { color: var(--tertiary); }
+.slpl-pill { display: inline-flex; align-items: center; justify-content: center; gap: 0.375rem; min-height: 36px; padding: 0 14px; border: 0; border-radius: 999px; background: var(--surface-lowest); color: var(--on-surface); font: inherit; font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: 0.02em; text-decoration: none; cursor: pointer; box-shadow: 0 1px 3px rgba(30, 26, 35, 0.1); white-space: nowrap; }
+.slpl-pill:hover:not(:disabled) { background: var(--surface-high); }
+.slpl-pill:disabled { opacity: 0.55; cursor: default; }
+.slpl-pill .material-symbols-outlined { color: var(--primary); }
+.slpl-pill.is-primary { background: var(--primary); color: var(--on-primary); box-shadow: 0 2px 8px rgba(160, 50, 35, 0.25); }
+.slpl-pill.is-primary:hover:not(:disabled) { background: var(--primary-container); }
+.slpl-pill.is-primary .material-symbols-outlined { color: currentColor; }
+.slpl-spin .material-symbols-outlined { animation: slpl-turn 0.9s linear infinite; }
+@keyframes slpl-turn { to { transform: rotate(360deg); } }
+.slpl-filters { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; border-radius: 16px; }
+.slpl-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; align-items: end; }
+.slpl-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.slpl-label { font-size: 11px; line-height: 14px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--on-surface-variant); }
+.slpl-select { position: relative; display: flex; align-items: center; min-width: 0; }
+.slpl-select select { width: 100%; height: 44px; padding: 0 36px 0 40px; border: 0; border-radius: 12px; background: var(--surface-low); color: var(--on-surface); font: inherit; font-size: 14px; font-weight: 600; appearance: none; -webkit-appearance: none; cursor: pointer; box-shadow: 0 1px 3px rgba(30, 26, 35, 0.08); text-overflow: ellipsis; }
+.slpl-select.is-plain select { padding-left: 12px; }
+.slpl-select select:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; background: var(--surface-lowest); }
+.slpl-select .is-lead, .slpl-select .is-trail { position: absolute; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--on-surface-variant); }
+.slpl-select .is-lead { left: 12px; color: var(--primary); }
+.slpl-select .is-trail { right: 10px; }
+.slpl-toggle { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; height: 44px; padding: 0 14px; border-radius: 12px; background: var(--surface-low); cursor: pointer; box-shadow: 0 1px 3px rgba(30, 26, 35, 0.08); font-size: 12px; font-weight: 700; color: var(--on-surface); }
+.slpl-toggle:hover { background: var(--surface-mid); }
+.slpl-toggle > span { display: inline-flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.slpl-toggle .material-symbols-outlined { color: var(--secondary); }
+.slpl-toggle input { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; flex: 0 0 auto; }
+.slpl-find { display: flex; flex-direction: column; gap: 0.75rem; }
+.slpl-search { position: relative; display: flex; align-items: center; width: 100%; }
+.slpl-search .material-symbols-outlined { position: absolute; left: 14px; color: var(--on-surface-variant); pointer-events: none; }
+.slpl-search input { width: 100%; height: 40px; padding: 0 14px 0 42px; border: 0; border-radius: 12px; background: var(--surface-low); color: var(--on-surface); font: inherit; font-size: 13px; box-shadow: 0 1px 3px rgba(30, 26, 35, 0.08); }
+.slpl-search input:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.slpl-count { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 11px; line-height: 14px; font-weight: 600; color: var(--on-surface-variant); }
+.slpl-count code { padding: 2px 8px; border-radius: 6px; background: var(--surface-high); color: var(--on-surface); font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 13px; font-weight: 600; }
+.slpl-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 1rem; }
+.slpl-kpi { display: flex; flex-direction: column; justify-content: space-between; gap: 0.5rem; min-width: 0; padding: 1rem; border-radius: 16px; background: var(--surface-lowest); box-shadow: 0 1px 3px rgba(30, 26, 35, 0.08); }
+.slpl-kpi:hover { box-shadow: 0 4px 14px rgba(30, 26, 35, 0.1); }
+.slpl-kpi-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.5rem; }
+.slpl-kpi-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: 0 0 auto; border-radius: 8px; background: var(--surface-high); color: var(--primary); }
+.slpl-kpi-icon.is-alert { background: var(--primary-fixed); color: var(--on-primary-fixed); }
+.slpl-kpi-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.5rem; margin-top: 4px; }
+.slpl-kpi-value strong { font-size: 32px; line-height: 40px; font-weight: 700; letter-spacing: -0.02em; }
+.slpl-kpi-value strong.is-primary { color: var(--primary); }
+.slpl-kpi-value span { font-size: 11px; line-height: 14px; font-weight: 600; letter-spacing: 0.04em; color: var(--on-surface-variant); }
+.slpl-kpi-value span.is-primary { color: var(--primary); }
+.slpl-kpi-value span.is-risk { color: var(--error); }
+.slpl-kpi-foot { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 18px; color: var(--on-surface-variant); }
+.slpl-kpi-foot i { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 999px; background: var(--primary); }
+.slpl-kpi-foot b { color: var(--primary); }
+.slpl-tabs { display: flex; gap: 0.5rem; overflow-x: auto; padding-top: 4px; scrollbar-width: none; }
+.slpl-tabs::-webkit-scrollbar { display: none; }
+.slpl-tab { display: inline-flex; align-items: center; gap: 0.5rem; flex: 0 0 auto; padding: 10px 18px; border: 0; border-radius: 12px 12px 0 0; background: var(--surface-mid); color: var(--on-surface-variant); font: inherit; font-size: 14px; line-height: 20px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.slpl-tab:hover { color: var(--on-surface); }
+.slpl-tab.is-active { background: var(--surface-lowest); color: var(--primary); font-weight: 700; box-shadow: 0 -1px 4px rgba(30, 26, 35, 0.06); }
+.slpl-tab code { padding: 1px 8px; border-radius: 999px; background: var(--surface-highest); color: var(--on-surface-variant); font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 11px; line-height: 16px; }
+.slpl-tab.is-active code { background: var(--primary-fixed); color: var(--on-primary-fixed); }
+.slpl-canvas { display: flex; flex-direction: column; gap: 1.5rem; padding: 1.5rem 1rem; border-radius: 0 16px 16px 16px; background: var(--surface-lowest); box-shadow: 0 1px 3px rgba(30, 26, 35, 0.08); min-width: 0; }
+.slpl-panel { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
+.slpl-panel-head { display: flex; flex-direction: column; gap: 0.5rem; }
+.slpl-h { font-size: 20px; line-height: 28px; font-weight: 600; letter-spacing: -0.01em; }
+.slpl-sub { margin: 0; font-size: 13px; line-height: 18px; color: var(--on-surface-variant); }
+.slpl-sorted { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 11px; font-weight: 600; color: var(--on-surface-variant); }
+.slpl-sorted b { padding: 4px 10px; border-radius: 999px; background: var(--primary-fixed); color: var(--primary); }
+.slpl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.slpl-table-wrap { width: 100%; overflow-x: auto; }
+.slpl-table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; font-size: 13px; line-height: 18px; }
+.slpl-table th { padding: 12px 12px; background: var(--surface-low); color: var(--on-surface-variant); font-size: 11px; line-height: 14px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap; }
+.slpl-table th:first-child { padding-left: 16px; border-radius: 12px 0 0 12px; }
+.slpl-table th:last-child { padding-right: 16px; border-radius: 0 12px 12px 0; }
+.slpl-table td { padding: 14px 12px; vertical-align: middle; }
+.slpl-table td:first-child { padding-left: 16px; }
+.slpl-table td:last-child { padding-right: 16px; }
+.slpl-table tbody tr:hover td { background: rgba(250, 240, 254, 0.6); }
+.slpl-table .is-num { text-align: center; }
+.slpl-table .is-end { text-align: right; }
+.slpl-mono { font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 13px; color: var(--on-surface-variant); overflow-wrap: anywhere; }
+.slpl-strong { font-weight: 700; color: var(--on-surface); }
+.slpl-good { font-size: 16px; line-height: 24px; font-weight: 700; color: var(--primary); }
+.slpl-bad { color: var(--error); font-weight: 700; }
+.slpl-pct { font-size: 16px; line-height: 24px; font-weight: 700; color: var(--on-surface); }
+.slpl-pct.is-low { color: var(--error); }
+.slpl-pct.is-high { color: var(--primary); }
+.slpl-person { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
+.slpl-avatar { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; flex: 0 0 auto; border-radius: 999px; background: var(--surface-high); color: var(--on-surface); font-size: 12px; line-height: 16px; font-weight: 700; }
+.slpl-avatar.is-warm { background: var(--primary-fixed); color: var(--on-primary-fixed); }
+.slpl-avatar.is-risk { background: var(--error-container); color: var(--on-error-container); }
+.slpl-who { display: flex; flex-direction: column; min-width: 0; }
+.slpl-name { font-size: 16px; line-height: 22px; font-weight: 600; color: var(--on-surface); overflow-wrap: anywhere; }
+.slpl-reg { font-size: 11px; line-height: 14px; font-weight: 600; color: var(--on-surface-variant); }
+.slpl-tag { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; background: var(--surface-high); color: var(--on-surface); font-size: 11px; line-height: 14px; font-weight: 700; white-space: nowrap; }
+.slpl-tag.is-ok { background: var(--surface-high); color: var(--primary); }
+.slpl-tag.is-risk { background: var(--error-container); color: var(--on-error-container); }
+.slpl-tag.is-warn { background: var(--warn-bg); color: var(--warn); }
+.slpl-tag.is-none { background: var(--surface-mid); color: var(--on-surface-variant); }
+.slpl-inspect { display: inline-flex; align-items: center; gap: 4px; padding: 6px 12px; border: 0; border-radius: 999px; background: var(--surface-mid); color: var(--primary); font: inherit; font-size: 12px; line-height: 16px; font-weight: 700; cursor: pointer; }
+.slpl-inspect:hover { background: var(--surface-highest); }
+.slpl-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 12px; color: var(--on-surface-variant); }
+.slpl-note { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0; padding: 0.75rem; border-radius: 12px; background: var(--surface-low); font-size: 12px; line-height: 18px; color: var(--on-surface-variant); }
+.slpl-footer { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; border-radius: 16px; background: var(--surface-low); }
+.slpl-footer-main { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
+.slpl-footer-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; flex: 0 0 auto; border-radius: 8px; background: var(--surface-high); }
+.slpl-footer strong { display: block; font-size: 12px; line-height: 16px; font-weight: 700; }
+.slpl-footer code { display: block; font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 18px; color: var(--on-surface-variant); overflow-wrap: anywhere; }
+.slpl-footer p { margin: 0; font-size: 11px; line-height: 16px; font-weight: 600; color: var(--on-surface-variant); }
+.slpl-drawer { position: fixed; inset: 0; z-index: 80; display: flex; justify-content: flex-end; }
+.slpl-backdrop { position: absolute; inset: 0; border: 0; background: rgba(51, 47, 56, 0.4); backdrop-filter: blur(2px); cursor: pointer; }
+.slpl-panel-drawer { position: relative; display: flex; flex-direction: column; gap: 1.5rem; width: 100%; max-width: 36rem; height: 100%; padding: 1.25rem 1rem; overflow-y: auto; background: var(--surface-lowest); box-shadow: -8px 0 32px rgba(30, 26, 35, 0.2); font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: var(--on-surface); animation: slpl-slide 0.22s ease-out; }
+@keyframes slpl-slide { from { transform: translateX(32px); opacity: 0; } to { transform: none; opacity: 1; } }
+.slpl-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.slpl-drawer-who { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
+.slpl-badge-icon { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; flex: 0 0 auto; border-radius: 12px; background: var(--primary); color: var(--on-primary); }
+.slpl-drawer-name { display: block; font-size: 20px; line-height: 28px; font-weight: 700; overflow-wrap: anywhere; }
+.slpl-close { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: 0 0 auto; border: 0; border-radius: 999px; background: var(--surface-mid); color: var(--on-surface); cursor: pointer; }
+.slpl-close:hover { background: var(--surface-high); }
+.slpl-standing { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 1rem; border-radius: 12px; background: var(--surface-low); }
+.slpl-standing .slpl-label { display: block; }
+.slpl-standing strong { display: block; font-size: 16px; line-height: 24px; font-weight: 700; }
+.slpl-standing small { display: block; font-size: 12px; line-height: 18px; color: var(--on-surface-variant); }
+.slpl-snap { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; }
+.slpl-snap > div { display: flex; flex-direction: column; align-items: center; padding: 0.75rem 0.25rem; border-radius: 12px; background: var(--surface-mid); text-align: center; min-width: 0; }
+.slpl-snap small { font-size: 11px; line-height: 14px; font-weight: 600; color: var(--on-surface-variant); }
+.slpl-snap b { margin-top: 4px; font-size: 20px; line-height: 28px; font-weight: 700; color: var(--primary); overflow-wrap: anywhere; }
+.slpl-snap b.is-ink { color: var(--on-surface); }
+.slpl-trail-h { display: flex; align-items: center; gap: 0.5rem; margin: 0 0 0.75rem; font-size: 16px; line-height: 24px; font-weight: 600; }
+.slpl-trail-h .material-symbols-outlined { color: var(--tertiary); }
+.slpl-line { position: relative; display: flex; flex-direction: column; gap: 1rem; margin: 0; padding: 0 0 0 20px; list-style: none; }
+.slpl-line::before { content: ''; position: absolute; left: 5px; top: 8px; bottom: 8px; width: 2px; background: var(--surface-highest); }
+.slpl-line li { position: relative; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.slpl-line li::before { content: ''; position: absolute; left: -20px; top: 6px; width: 12px; height: 12px; border-radius: 999px; background: var(--surface-highest); box-shadow: 0 0 0 4px var(--surface-lowest); }
+.slpl-line li.is-primary::before { background: var(--primary); }
+.slpl-line li.is-tertiary::before { background: var(--tertiary); }
+.slpl-line li.is-risk::before { background: var(--error); }
+.slpl-line b { font-size: 14px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.slpl-line span { font-size: 13px; line-height: 18px; color: var(--on-surface-variant); }
+.slpl-line em { font-style: normal; font-size: 11px; line-height: 16px; font-weight: 600; color: var(--primary); }
+.slpl-drawer-foot { display: flex; flex-direction: column; gap: 0.5rem; margin-top: auto; }
+.slpl-drawer-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0.5rem; }
+.slpl-drawer-actions a { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--surface-mid); color: var(--on-surface); font-size: 12px; line-height: 16px; font-weight: 700; text-decoration: none; }
+.slpl-drawer-actions a:hover { background: var(--surface-high); }
+.slpl-drawer-actions a.is-primary { background: var(--primary); color: var(--on-primary); }
+.slpl-drawer-actions a.is-primary:hover { background: var(--primary-container); }
+.slpl-drawer-actions a.is-primary { grid-column: 1 / -1; }
+.slpl-drawer-foot p { margin: 0; text-align: center; font-size: 11px; line-height: 16px; color: var(--on-surface-variant); }
 @media (min-width: 640px) {
-  .slpr-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .slpr-filters { grid-template-columns: minmax(0, 1fr) 190px 260px auto; }
+  .slpl-find { flex-direction: row; align-items: center; justify-content: space-between; }
+  .slpl-search { max-width: 28rem; }
+  .slpl-panel-head { flex-direction: row; align-items: center; justify-content: space-between; }
+  .slpl-drawer-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .slpl-drawer-actions a.is-primary { grid-column: auto; }
 }
-@media (min-width: 1024px) {
-  .slpr-topbar { flex-direction: row; align-items: center; justify-content: space-between; }
-  .slpr-title { font-size: 28px; line-height: 36px; }
+@media (min-width: 768px) {
+  .slpl-head { flex-direction: row; align-items: flex-end; justify-content: space-between; }
+  .slpl-grid { grid-template-columns: repeat(12, minmax(0, 1fr)); align-items: end; }
+  .slpl-grid .is-c4 { grid-column: span 4; }
+  .slpl-grid .is-c3 { grid-column: span 3; }
+  .slpl-grid .is-c2 { grid-column: span 2; }
+  .slpl-footer { flex-direction: row; align-items: center; justify-content: space-between; }
+  .slpl-canvas { padding: 1.5rem; }
+  .slpl-panel-drawer { padding: 2rem; }
 }
-@media (min-width: 1280px) {
-  .slpr-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .slpr-split { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
-  .slpr-sticky { position: sticky; top: 5rem; }
+@media (min-width: 768px) and (max-width: 1279px) {
+  .slpl-grid .is-c4 { grid-column: span 6; }
+  .slpl-grid .is-c3 { grid-column: span 6; }
+  .slpl-grid .is-c2 { grid-column: span 6; }
 }
-@media (max-width: 767px) {
-  .slpr-table-wrap { overflow: visible; }
-  .slpr-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-  .slpr-table, .slpr-table tbody, .slpr-table tr, .slpr-table td { display: block; width: 100%; }
-  .slpr-table tr { margin-bottom: 0.75rem; padding: 0.75rem; border-radius: 12px; background: var(--surface-low); }
-  .slpr-table tr.is-selected { box-shadow: 0 0 0 2px var(--primary-container); }
-  .slpr-table td { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 6px 0; border: 0; text-align: right; }
-  .slpr-table tr.is-selected td { background: transparent; }
-  .slpr-table td::before { content: attr(data-label); flex: 0 0 auto; font-size: 11px; line-height: 14px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--on-surface-variant); text-align: left; }
-  .slpr-table td.is-primary { display: block; text-align: left; padding-bottom: 8px; }
-  .slpr-table td.is-primary::before { display: none; }
-  .slpr-panel { padding: 1.125rem; }
-  .slpr-hist { gap: 0.25rem; }
-  .slpr-band { padding: 0.5rem 0.125rem; }
-  .slpr-band span.is-range { font-size: 9px; }
+@media (max-width: 819px) {
+  .slpl-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .slpl-table, .slpl-table tbody, .slpl-table tr, .slpl-table td { display: block; width: 100%; }
+  .slpl-table tr { margin-bottom: 0.75rem; padding: 0.5rem 0; border-radius: 12px; background: var(--surface-low); }
+  .slpl-table td { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 6px 16px; text-align: right; }
+  .slpl-table td:first-child { padding-left: 16px; }
+  .slpl-table td::before { content: attr(data-label); flex: 0 0 auto; font-size: 11px; line-height: 14px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--on-surface-variant); text-align: left; }
+  .slpl-table td.is-first { justify-content: flex-start; text-align: left; }
+  .slpl-table td.is-first::before { display: none; }
+  .slpl-table .is-num, .slpl-table .is-end { text-align: right; }
+  .slpl-table tbody tr:hover td { background: transparent; }
 }
-@media (max-width: 479px) {
-  .slpr-hero { padding: 1.125rem; }
-  .slpr-ringrow { flex-direction: column; align-items: flex-start; }
+@media print {
+  .slpl-noprint, .slpl-tabs, .slpl-drawer, .slpl-pager { display: none !important; }
+  .slpl-table-wrap { overflow: visible; }
+  .slpl-canvas, .slpl-kpi, .slpl-filters { box-shadow: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .slpl-panel-drawer, .slpl-spin .material-symbols-outlined { animation: none; }
 }
 `
 
-/* ---------- helpers ---------- */
-
-const numberOr = (value) => (value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null)
-const pctText = (value) => (value === null || value === undefined ? '—' : `${trimNumber(value)}%`)
-const num = (value) => (value === null || value === undefined ? '—' : trimNumber(value))
-
-function pickList(data, keys) {
-  for (const key of keys) {
-    if (Array.isArray(data?.[key])) return data[key]
-  }
-  return Array.isArray(data) ? data : toList(data)
-}
-
-function parseDay(text) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(text ?? ''))
-  return match ? { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]), iso: `${match[1]}-${match[2]}-${match[3]}` } : null
-}
-
-const shortDay = (day) => (day ? `${day.day} ${MONTHS[day.month - 1]}` : '')
-const fullDay = (day) => (day ? `${day.day} ${MONTHS[day.month - 1]} ${day.year}` : '—')
-
-function readAttendance(raw) {
-  const id = raw?.student_id ?? raw?.id
-  if (!id) return null
-  const present = numberOr(raw.present)
-  const late = numberOr(raw.late)
-  const absent = numberOr(raw.absent)
-  const excused = numberOr(raw.excused)
-  const haveCounts = present !== null || late !== null || absent !== null
-  const attended = haveCounts ? (present ?? 0) + (late ?? 0) : numberOr(raw.attended)
-  const counted = haveCounts ? (present ?? 0) + (late ?? 0) + (absent ?? 0) : numberOr(raw.counted_sessions ?? raw.counted)
-  const pct = counted > 0 && attended !== null ? (attended / counted) * 100 : numberOr(raw.attendance_pct)
-  return { id: String(id), name: raw.full_name ?? raw.name ?? '', reg: raw.registration_number ?? raw.reg_no ?? '', present, late, absent, excused, attended, counted, pct }
-}
-
-function readPerformance(raw) {
-  const id = raw?.student_id ?? raw?.id
-  if (!id) return null
-  const total = numberOr(raw.weighted_total ?? raw.total)
-  const covered = numberOr(raw.weight_covered ?? raw.covered)
-  const pct = covered > 0 && total !== null ? (total / covered) * 100 : numberOr(raw.percentage ?? raw.percent)
-  return { id: String(id), name: raw.full_name ?? raw.name ?? '', reg: raw.registration_number ?? raw.reg_no ?? '', total, covered, pct }
-}
-
-function readSession(raw, index) {
-  const present = numberOr(raw?.present) ?? 0
-  const late = numberOr(raw?.late) ?? 0
-  const absent = numberOr(raw?.absent) ?? 0
-  const excused = numberOr(raw?.excused) ?? 0
-  const attended = present + late
-  const counted = attended + absent
-  return { key: String(raw?.id ?? raw?.session_id ?? index), date: parseDay(raw?.session_date), topic: raw?.topic ?? '', present, late, absent, excused, attended, counted, pct: counted > 0 ? (attended / counted) * 100 : null }
-}
-
-function readAssessment(raw, index) {
-  return {
-    key: String(raw?.id ?? raw?.assessment_id ?? index),
-    name: raw?.name ?? raw?.title ?? 'Assessment',
-    type: raw?.type ?? '',
-    maxMarks: numberOr(raw?.max_marks),
-    weight: numberOr(raw?.weight),
-    entered: numberOr(raw?.marks_entered ?? raw?.count),
-    mean: numberOr(raw?.mean ?? raw?.average ?? raw?.avg),
-    min: numberOr(raw?.min ?? raw?.lowest),
-    max: numberOr(raw?.max ?? raw?.highest),
-  }
-}
-
-function readAssignment(raw, index, enrolled) {
-  const submitted = numberOr(raw?.submitted) ?? 0
-  const late = numberOr(raw?.late) ?? 0
-  const graded = numberOr(raw?.graded) ?? 0
-  const missing = numberOr(raw?.missing) ?? 0
-  const total = numberOr(raw?.total ?? raw?.enrolled ?? raw?.expected) ?? enrolled
-  const received = total !== null && total !== undefined ? Math.max(0, total - missing) : submitted + late + graded
-  const expected = total !== null && total !== undefined ? total : received + missing
-  return {
-    key: String(raw?.id ?? raw?.assignment_id ?? index),
-    title: raw?.title ?? raw?.name ?? 'Assignment',
-    due: parseDay(raw?.due_at),
-    maxMarks: numberOr(raw?.max_marks),
-    submitted,
-    late,
-    graded,
-    missing,
-    received,
-    expected,
-    pct: expected > 0 ? (received / expected) * 100 : null,
-  }
-}
-
-// A student's standing combines the attendance rule and the pass mark on the weight marked so far.
-function standingOf(student) {
-  const lowAttendance = student.attendance && student.attendance.counted > 0 && student.attendance.pct !== null && student.attendance.pct < ATTENDANCE_MIN
-  const lowMarks = student.performance && student.performance.pct !== null && student.performance.pct < PASS_PERCENT
-  if (lowAttendance && lowMarks) return { id: 'both', label: 'Needs attention', tone: 'risk', flagged: true, reason: `Attendance is under ${ATTENDANCE_MIN}% and marks are under ${PASS_PERCENT}% of the weight marked so far.` }
-  if (lowMarks) return { id: 'marks', label: 'Marks at risk', tone: 'risk', flagged: true, reason: `Marks are under ${PASS_PERCENT}% of the weight marked so far.` }
-  if (lowAttendance) return { id: 'attendance', label: 'Attendance warning', tone: 'warn', flagged: true, reason: `Attendance is under the ${ATTENDANCE_MIN}% minimum.` }
-  const hasData = (student.attendance && student.attendance.pct !== null) || (student.performance && student.performance.pct !== null)
-  return hasData ? { id: 'good', label: 'Good standing', tone: 'ok', flagged: false, reason: 'Attendance and marks are both within the portal thresholds.' } : { id: 'none', label: 'No data yet', tone: 'none', flagged: false, reason: 'Nothing has been recorded for this student yet.' }
-}
-
-function csvCell(value) {
-  let text = String(value ?? '')
-  if (/^[=+\-@]/.test(text)) text = `'${text}`
-  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
-}
-
-function toCsv(header, rows) {
-  return [header, ...rows].map((line) => line.map(csvCell).join(',')).join('\n')
-}
-
-function downloadText(name, text, type) {
-  const url = URL.createObjectURL(new Blob([text], { type }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = name
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  URL.revokeObjectURL(url)
-}
-
-/* ---------- pieces ---------- */
-
-function Table({ label, columns, rows, rowKey, selectedKey }) {
+function Table({ label, columns, rows, rowKey }) {
   return (
-    <div className="slpr-table-wrap">
-      <table className="slpr-table" aria-label={label}>
+    <div className="slpl-table-wrap">
+      <table className="slpl-table" aria-label={label}>
         <thead>
           <tr>
             {columns.map((column) => (
-              <th key={column.key} scope="col">
+              <th key={column.key} scope="col" className={column.align === 'center' ? 'is-num' : column.align === 'end' ? 'is-end' : ''}>
                 {column.label}
               </th>
             ))}
@@ -387,9 +313,9 @@ function Table({ label, columns, rows, rowKey, selectedKey }) {
         </thead>
         <tbody>
           {rows.map((row) => (
-            <tr key={rowKey(row)} className={selectedKey && selectedKey === rowKey(row) ? 'is-selected' : ''}>
+            <tr key={rowKey(row)}>
               {columns.map((column, index) => (
-                <td key={column.key} data-label={column.label} className={index === 0 ? 'is-primary' : ''}>
+                <td key={column.key} data-label={column.label} className={`${index === 0 ? 'is-first' : ''} ${column.align === 'center' ? 'is-num' : column.align === 'end' ? 'is-end' : ''}`.trim()}>
                   {column.render(row)}
                 </td>
               ))}
@@ -401,16 +327,37 @@ function Table({ label, columns, rows, rowKey, selectedKey }) {
   )
 }
 
-function Person({ student, index }) {
-  const standing = student.standing
+function Person({ student, subtitle }) {
+  const risk = student.standing?.tone === 'risk'
   return (
-    <div className="slpr-person">
-      <span className={`slpr-avatar is-t${index % 3} ${standing.tone === 'risk' ? 'is-risk' : ''}`} aria-hidden="true">
+    <div className="slpl-person">
+      <span className={`slpl-avatar ${risk ? 'is-risk' : 'is-warm'}`} aria-hidden="true">
         {initials(student.name)}
       </span>
-      <span style={{ minWidth: 0 }}>
-        <span className="slpr-name">{student.name || 'Student'}</span>
-        {student.reg && <span className="slpr-reg">#{student.reg}</span>}
+      <span className="slpl-who">
+        <span className="slpl-name">{student.name || 'Student'}</span>
+        {subtitle && <span className="slpl-reg">{subtitle}</span>}
+      </span>
+    </div>
+  )
+}
+
+function Pager({ total, page, onPage, noun }) {
+  if (total <= PAGE_SIZE) return null
+  const pages = Math.ceil(total / PAGE_SIZE)
+  const safe = Math.min(page, pages)
+  return (
+    <div className="slpl-pager">
+      <span>
+        Showing {(safe - 1) * PAGE_SIZE + 1}–{Math.min(safe * PAGE_SIZE, total)} of {total} {noun}
+      </span>
+      <span className="slpc-inline">
+        <button type="button" className="slpc-btn slpc-btn-soft" disabled={safe <= 1} onClick={() => onPage(safe - 1)}>
+          Previous
+        </button>
+        <button type="button" className="slpc-btn slpc-btn-soft" disabled={safe >= pages} onClick={() => onPage(safe + 1)}>
+          Next
+        </button>
       </span>
     </div>
   )
@@ -424,23 +371,195 @@ function Waiting({ phase, children }) {
   )
 }
 
+function Kpi({ label, icon, alert, children, foot }) {
+  return (
+    <div className="slpl-kpi">
+      <div className="slpl-kpi-top">
+        <span className="slpl-label">{label}</span>
+        <span className={`slpl-kpi-icon ${alert ? 'is-alert' : ''}`}>{renderIcon(icon, 18)}</span>
+      </div>
+      <div className="slpl-kpi-value">{children}</div>
+      <div className="slpl-kpi-foot">{foot}</div>
+    </div>
+  )
+}
+
+// What one assignment row means for one student (the report answers with counts of 0 or 1 when filtered).
+function submissionTrail(row) {
+  const mark = row.averageMark !== null && row.maxMarks !== null ? `${num(row.averageMark)} / ${num(row.maxMarks)}${row.averagePct !== null ? ` (${trimNumber(row.averagePct)}%)` : ''}` : null
+  if (row.graded > 0 || row.returned > 0) return { tone: 'primary', title: `${row.title}: graded`, detail: mark ? `Awarded ${mark}` : 'Marked by the lecturer', stamp: row.returned > 0 ? 'Returned for revision' : '' }
+  if (row.late > 0) return { tone: 'risk', title: `${row.title}: submitted late`, detail: 'Waiting to be graded', stamp: 'Late' }
+  if (row.submitted > 0) return { tone: 'primary', title: `${row.title}: submitted`, detail: 'Waiting to be graded', stamp: 'On time' }
+  if (row.missing > 0) return { tone: 'risk', title: `${row.title}: missing`, detail: 'The deadline has passed and nothing was handed in', stamp: 'Missing' }
+  return { tone: 'none', title: `${row.title}: not submitted yet`, detail: 'The deadline has not passed', stamp: '' }
+}
+
+function StudentDrawer({ courseId, course, student, onClose }) {
+  const closeRef = useRef(null)
+  const suffix = `?student_id=${encodeURIComponent(student.id)}`
+  const attendanceOne = useQuery({ queryKey: [...attendanceKey(courseId), student.id], queryFn: () => api(`/courses/${courseId}/reports/attendance${suffix}`), retry: false })
+  const submissionsOne = useQuery({ queryKey: [...submissionsKey(courseId), student.id], queryFn: () => api(`/courses/${courseId}/reports/submissions${suffix}`), retry: false })
+  const performanceOne = useQuery({ queryKey: [...performanceKey(courseId), student.id], queryFn: () => api(`/courses/${courseId}/reports/performance${suffix}`), retry: false })
+
+  useEffect(() => {
+    closeRef.current?.focus()
+    const onKey = (event) => {
+      if (event.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const sessionRows = pickList(attendanceOne.data, ['sessions']).map(readSession)
+  const assignmentRows = pickList(submissionsOne.data, ['assignments']).map((raw, index) => readAssignment(raw, index, 1))
+  const assessmentRows = pickList(performanceOne.data, ['assessments']).map((raw, index) => ({ ...readAssessment(raw, index), maxRaw: raw?.max_marks }))
+
+  const stamp = (day) => (day ? day.iso : '')
+  const trail = []
+  sessionRows.forEach((session) => {
+    const status = session.present > 0 ? 'Present' : session.late > 0 ? 'Late' : session.absent > 0 ? 'Absent' : session.excused > 0 ? 'Excused' : 'Not marked'
+    trail.push({ key: `s-${session.key}`, sort: stamp(session.date), tone: session.absent > 0 ? 'risk' : session.present > 0 || session.late > 0 ? 'tertiary' : 'none', title: `Attendance: ${status}${session.topic ? ` • ${session.topic}` : ''}`, detail: 'Lecture session', stamp: fullDay(session.date) })
+  })
+  const assignmentTrail = assignmentRows.map((row, index) => ({ key: `a-${row.key}-${index}`, sort: stamp(row.due), ...submissionTrail(row), stamp: [fullDay(row.due), submissionTrail(row).stamp].filter((part) => part && part !== '—').join(' • ') }))
+  trail.push(...assignmentTrail)
+  trail.sort((a, b) => b.sort.localeCompare(a.sort))
+  const marksTrail = assessmentRows.map((row) => {
+    const has = row.entered !== null && row.entered > 0 && row.mean !== null
+    const percent = has && row.maxMarks > 0 ? (row.mean / row.maxMarks) * 100 : null
+    return {
+      key: `m-${row.key}`,
+      tone: has ? 'primary' : 'none',
+      title: `${row.name}${row.type ? ` (${sentenceCase(row.type)})` : ''}`,
+      detail: has ? `Mark ${num(row.mean)} / ${num(row.maxMarks)}${percent !== null ? ` (${trimNumber(percent)}%)` : ''}` : 'No mark entered yet',
+      stamp: [row.weight !== null ? `Weight ${trimNumber(row.weight)}%` : '', row.published === true ? 'Published' : row.published === false ? 'Not published' : ''].filter(Boolean).join(' • '),
+    }
+  })
+
+  const received = assignmentRows.reduce((sum, row) => sum + row.received, 0)
+  const waiting = assignmentRows.reduce((sum, row) => sum + row.submitted + row.late, 0)
+  const loading = attendanceOne.isPending || submissionsOne.isPending || performanceOne.isPending
+  const failed = [attendanceOne, submissionsOne, performanceOne].some((query) => query.isError && !isNotReady(query.error))
+  const attendance = student.attendance
+  const performance = student.performance
+
+  return (
+    <div className="slpl-drawer">
+      <button type="button" className="slpl-backdrop" aria-label="Close student inspector" onClick={onClose} tabIndex={-1} />
+      <div className="slpl-panel-drawer" role="dialog" aria-modal="true" aria-label={`Student inspector: ${student.name || 'Student'}`}>
+        <div className="slpl-drawer-head">
+          <div className="slpl-drawer-who">
+            <span className="slpl-badge-icon">{renderIcon('badge', 22)}</span>
+            <span style={{ minWidth: 0 }}>
+              <span className="slpl-drawer-name">{student.name || 'Student'}</span>
+              {student.reg && <span className="slpl-mono slpl-strong">{student.reg}</span>}
+            </span>
+          </div>
+          <button type="button" ref={closeRef} className="slpl-close" aria-label="Close" onClick={onClose}>
+            {renderIcon('close', 20)}
+          </button>
+        </div>
+
+        <div className="slpl-standing">
+          <span>
+            <span className="slpl-label">Standing in this course</span>
+            <strong>{student.standing.label}</strong>
+            <small>{student.standing.reason}</small>
+          </span>
+          <span className="slpl-tag is-ok">{course?.course_code ?? 'Course'} enrolled</span>
+        </div>
+
+        <div className="slpl-snap" aria-label="Snapshot">
+          <div>
+            <small>Attendance</small>
+            <b>{attendance && attendance.pct !== null ? pctText(attendance.pct) : '—'}</b>
+            <small>{attendance && attendance.counted > 0 ? `${attendance.attended}/${attendance.counted} sessions` : 'No sessions counted'}</small>
+          </div>
+          <div>
+            <small>Current mark</small>
+            <b className="is-ink">{performance && performance.pct !== null ? pctText(performance.pct) : '—'}</b>
+            <small>{performance && performance.pct !== null ? `${num(performance.total)} of ${num(performance.covered)} marked` : 'No marks yet'}</small>
+          </div>
+          <div>
+            <small>Submissions</small>
+            <b>{submissionsOne.isSuccess ? `${received} / ${assignmentRows.length}` : '—'}</b>
+            <small>{submissionsOne.isSuccess ? `${waiting} awaiting grade` : 'Loading'}</small>
+          </div>
+        </div>
+
+        <div>
+          <h3 className="slpl-trail-h">
+            {renderIcon('history', 18)}
+            Course interaction trail
+          </h3>
+          {loading && <Skeleton height={120} label="Loading this student's records" />}
+          {!loading && failed && (
+            <div className="slpc-alert" role="alert">
+              Some of this student&apos;s records could not be loaded.
+            </div>
+          )}
+          {!loading && trail.length + marksTrail.length === 0 && !failed && <p className="slpc-empty">Nothing has been recorded for this student yet.</p>}
+          {!loading && trail.length + marksTrail.length > 0 && (
+            <ul className="slpl-line" aria-label="Trail">
+              {[...trail, ...marksTrail].map((item) => (
+                <li key={item.key} className={item.tone && item.tone !== 'none' ? `is-${item.tone}` : ''}>
+                  <b>{item.title}</b>
+                  <span>{item.detail}</span>
+                  {item.stamp && <em>{item.stamp}</em>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="slpl-drawer-foot">
+          <div className="slpl-drawer-actions">
+            <Link to={`/lecturer/courses/${courseId}/attendance`}>
+              {renderIcon('edit_calendar', 16)}
+              Edit Attendance
+            </Link>
+            <Link to={`/lecturer/courses/${courseId}/marks`}>
+              {renderIcon('edit_note', 16)}
+              Edit Marks
+            </Link>
+            <Link to="/lecturer/assignments" className="is-primary">
+              {renderIcon('rule', 16)}
+              Grade Submissions
+            </Link>
+          </div>
+          <p>Changes are made on those pages, then come back here and press Refresh.</p>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /* ---------- page ---------- */
 
 export default function LecturerReports() {
   useCourseFonts()
   const { courseId: routeCourseId } = useParams()
   const [pickedCourse, setPickedCourse] = useState(routeCourseId || '')
-  const [tab, setTab] = useState('overview')
+  const [cycle, setCycle] = useState('all')
+  const [typeFilter, setTypeFilter] = useState('all')
+  const [tab, setTab] = useState('attendance')
   const [search, setSearch] = useState('')
-  const [risk, setRisk] = useState('all')
-  const [sort, setSort] = useState('name')
+  const [flagLow, setFlagLow] = useState(false)
   const [page, setPage] = useState(1)
-  const [selectedId, setSelectedId] = useState('')
+  const [inspectedId, setInspectedId] = useState('')
+  const [now, setNow] = useState(() => Date.now())
+  const openerRef = useRef(null)
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30000)
+    return () => clearInterval(timer)
+  }, [])
 
   const coursesQuery = useQuery({ queryKey: COURSES_KEY, queryFn: fetchCourses })
   const courses = toList(coursesQuery.data)
   const course = courses.find((entry) => entry.id === pickedCourse) ?? courses[0]
   const courseId = course?.id
+  const cycles = [...new Set(courses.map(cycleOf))]
+  const courseChoices = courses.filter((entry) => cycle === 'all' || cycleOf(entry) === cycle || entry.id === courseId)
 
   const detailQuery = useQuery({ queryKey: courseKey(courseId), queryFn: () => api(`/courses/${courseId}`), enabled: Boolean(courseId) })
   const attendanceQuery = useQuery({ queryKey: attendanceKey(courseId), queryFn: () => api(`/courses/${courseId}/reports/attendance`), enabled: Boolean(courseId), retry: false })
@@ -458,23 +577,17 @@ export default function LecturerReports() {
   const attMissing = attendanceQuery.isError && isNotReady(attendanceQuery.error)
   const perfMissing = performanceQuery.isError && isNotReady(performanceQuery.error)
   const subMissing = submissionsQuery.isError && isNotReady(submissionsQuery.error)
+  const dataReady = attReady || perfReady
+  const refreshing = reports.some((query) => query.isFetching) || detailQuery.isFetching
+  const syncedAt = Math.max(0, ...reports.map((query) => (query.isSuccess ? query.dataUpdatedAt : 0)))
 
   // ----- normalise -----
-  const attendanceStudents = []
-  pickList(attendanceQuery.data, ['students', 'per_student', 'items']).forEach((raw) => {
-    const student = readAttendance(raw)
-    if (student) attendanceStudents.push(student)
-  })
-  const performanceStudents = []
-  pickList(performanceQuery.data, ['students', 'per_student', 'items']).forEach((raw) => {
-    const student = readPerformance(raw)
-    if (student) performanceStudents.push(student)
-  })
-  const sessions = pickList(attendanceQuery.data?.sessions ? attendanceQuery.data : { sessions: attendanceQuery.data?.per_session }, ['sessions']).map(readSession).sort((a, b) => (a.date?.iso ?? '').localeCompare(b.date?.iso ?? ''))
+  const attendanceStudents = pickList(attendanceQuery.data, ['students', 'per_student', 'items']).map(readAttendance).filter(Boolean)
+  const performanceStudents = pickList(performanceQuery.data, ['students', 'per_student', 'items']).map(readPerformance).filter(Boolean)
+  const sessions = pickList(attendanceQuery.data?.sessions ? attendanceQuery.data : { sessions: attendanceQuery.data?.per_session }, ['sessions']).map(readSession)
   const assessments = pickList(performanceQuery.data?.assessments ? performanceQuery.data : { assessments: performanceQuery.data?.per_assessment }, ['assessments']).map(readAssessment)
   const assignments = pickList(submissionsQuery.data, ['assignments', 'per_assignment', 'items']).map((raw, index) => readAssignment(raw, index, enrolled))
 
-  // ----- merge students from both reports -----
   const byId = new Map()
   attendanceStudents.forEach((entry) => byId.set(entry.id, { id: entry.id, name: entry.name, reg: entry.reg, attendance: entry, performance: null }))
   performanceStudents.forEach((entry) => {
@@ -488,8 +601,6 @@ export default function LecturerReports() {
     }
   })
   const students = [...byId.values()].map((student) => ({ ...student, standing: standingOf(student) }))
-  const ranked = students.filter((student) => student.performance && student.performance.pct !== null).sort((a, b) => b.performance.pct - a.performance.pct)
-  const rankOf = (student) => ranked.findIndex((entry) => entry.id === student.id) + 1
 
   // ----- KPIs -----
   const withAttendance = attendanceStudents.filter((student) => student.counted > 0)
@@ -502,63 +613,64 @@ export default function LecturerReports() {
   const expectedTotal = assignments.reduce((sum, entry) => sum + entry.expected, 0)
   const lateTotal = assignments.reduce((sum, entry) => sum + entry.late, 0)
   const missingTotal = assignments.reduce((sum, entry) => sum + entry.missing, 0)
+  const gradedTotal = assignments.reduce((sum, entry) => sum + entry.graded + entry.returned, 0)
+  const ungradedTotal = assignments.reduce((sum, entry) => sum + entry.submitted + entry.late, 0)
   const submissionRate = subReady && expectedTotal > 0 ? (receivedTotal / expectedTotal) * 100 : null
 
-  const percents = ranked.map((student) => student.performance.pct)
+  const percents = performanceStudents.map((student) => student.pct).filter((value) => value !== null)
   const mean = perfReady && percents.length > 0 ? percents.reduce((sum, value) => sum + value, 0) / percents.length : null
-  const deviation = mean !== null ? Math.sqrt(percents.reduce((sum, value) => sum + (value - mean) ** 2, 0) / percents.length) : null
-  const passing = percents.length > 0 ? (percents.filter((value) => value >= PASS_PERCENT).length / percents.length) * 100 : null
-  const bandCounts = BANDS.map((band) => ({ ...band, count: percents.filter(band.test).length }))
-  const bandMax = Math.max(1, ...bandCounts.map((band) => band.count))
-  const lowMarks = ranked.filter((student) => student.performance.pct < PASS_PERCENT)
-  const coveredWeight = performanceStudents.find((student) => student.covered !== null)?.covered ?? null
-  const flagged = students.filter((student) => student.standing.flagged)
-  const dataReady = attReady || perfReady
+  const sortedPercents = [...percents].sort((a, b) => a - b)
+  const median = sortedPercents.length === 0 ? null : sortedPercents.length % 2 ? sortedPercents[(sortedPercents.length - 1) / 2] : (sortedPercents[sortedPercents.length / 2 - 1] + sortedPercents[sortedPercents.length / 2]) / 2
 
-  // ----- roster filters -----
+  // ----- filters -----
   const needle = search.trim().toLowerCase()
-  const filtered = students
-    .filter((student) => !needle || `${student.name} ${student.reg}`.toLowerCase().includes(needle))
-    .filter((student) => risk === 'all' || (risk === 'risk' ? student.standing.flagged : student.standing.id === 'good'))
-    .sort((a, b) => {
-      if (sort === 'result') return (b.performance?.pct ?? -1) - (a.performance?.pct ?? -1)
-      if (sort === 'attendance') return (a.attendance?.pct ?? 101) - (b.attendance?.pct ?? 101)
-      return String(a.name).localeCompare(String(b.name))
-    })
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
-  const safePage = Math.min(page, pageCount)
-  const pageRows = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)
-  const selected = students.find((student) => student.id === selectedId) ?? filtered[0]
-  const filtersOn = Boolean(needle) || risk !== 'all' || sort !== 'name'
+  const visible = students.filter((student) => (!needle || `${student.name} ${student.reg}`.toLowerCase().includes(needle)) && (!flagLow || belowAttendance(student)))
+  const attendanceRows = visible.filter((student) => student.attendance).sort(byPercentDesc((student) => student.attendance.pct))
+  const ledgerRows = visible.filter((student) => student.performance).sort(byPercentDesc((student) => student.performance.pct))
+  const types = [...new Set(assessments.map((entry) => entry.type).filter(Boolean))]
+  const typedAssessments = assessments.filter((entry) => typeFilter === 'all' || entry.type === typeFilter)
+  const filtersOn = Boolean(needle) || flagLow || typeFilter !== 'all'
+  const inspected = students.find((student) => student.id === inspectedId)
 
-  const resetFilters = () => {
-    setSearch('')
-    setRisk('all')
-    setSort('name')
+  const goTab = (id) => {
+    setTab(id)
     setPage(1)
   }
   const pickCourse = (id) => {
     setPickedCourse(id)
-    setSelectedId('')
-    resetFilters()
+    setInspectedId('')
+    setSearch('')
+    setFlagLow(false)
+    setTypeFilter('all')
+    setPage(1)
+  }
+  const pickCycle = (value) => {
+    setCycle(value)
+    const matching = courses.filter((entry) => value === 'all' || cycleOf(entry) === value)
+    if (matching.length > 0 && !matching.some((entry) => entry.id === courseId)) pickCourse(matching[0].id)
+  }
+  const openStudent = (event, id) => {
+    openerRef.current = event.currentTarget
+    setInspectedId(id)
+  }
+  const closeStudent = () => {
+    setInspectedId('')
+    setTimeout(() => openerRef.current?.focus(), 0)
+  }
+  const refresh = () => {
+    reports.forEach((query) => query.refetch())
+    detailQuery.refetch()
+    setNow(Date.now())
   }
 
   // ----- exports -----
-  const exportCsv = () => {
-    const code = course?.course_code ?? 'course'
-    if (tab === 'submissions') {
-      downloadText(`submissions-${code}.csv`, toCsv(['Assignment', 'Due', 'Max marks', 'Expected', 'Received', 'Late', 'Graded', 'Missing', 'Rate %'], assignments.map((e) => [e.title, e.due?.iso ?? '', e.maxMarks ?? '', e.expected, e.received, e.late, e.graded, e.missing, e.pct === null ? '' : trimNumber(e.pct)])), 'text/csv')
-    } else if (tab === 'marks') {
-      downloadText(`assessments-${code}.csv`, toCsv(['Assessment', 'Type', 'Max marks', 'Weight %', 'Marks entered', 'Mean', 'Lowest', 'Highest'], assessments.map((e) => [e.name, e.type, e.maxMarks ?? '', e.weight ?? '', e.entered ?? '', e.mean ?? '', e.min ?? '', e.max ?? ''])), 'text/csv')
-    } else if (tab === 'attendance') {
-      downloadText(`attendance-${code}.csv`, toCsv(['Student', 'Registration no.', 'Present', 'Late', 'Excused', 'Absent', 'Attended', 'Counted', 'Attendance %'], filtered.filter((s) => s.attendance).map((s) => [s.name, s.reg, s.attendance.present ?? '', s.attendance.late ?? '', s.attendance.excused ?? '', s.attendance.absent ?? '', s.attendance.attended ?? '', s.attendance.counted ?? '', s.attendance.pct === null ? '' : trimNumber(s.attendance.pct)])), 'text/csv')
-    } else {
-      downloadText(`roster-${code}.csv`, toCsv(['Student', 'Registration no.', 'Attended', 'Counted', 'Attendance %', 'Weighted total', 'Weight marked', 'Weighted result %', 'Standing'], filtered.map((s) => [s.name, s.reg, s.attendance?.attended ?? '', s.attendance?.counted ?? '', s.attendance?.pct == null ? '' : trimNumber(s.attendance.pct), s.performance?.total ?? '', s.performance?.covered ?? '', s.performance?.pct == null ? '' : trimNumber(s.performance.pct), s.standing.label])), 'text/csv')
-    }
-  }
-  const exportReady = (tab === 'submissions' && subReady && assignments.length > 0) || (tab === 'marks' && perfReady && assessments.length > 0) || (tab === 'attendance' && attReady && filtered.some((s) => s.attendance)) || (tab === 'overview' && dataReady && filtered.length > 0)
-
-  const showFilters = (tab === 'overview' || tab === 'attendance') && dataReady
+  const code = course?.course_code ?? 'course'
+  const exportAttendance = () => downloadText(`attendance-${code}.csv`, toCsv(['Student', 'Registration no.', 'Present', 'Late', 'Excused', 'Absent', 'Attended', 'Counted', 'Attendance %', 'Eligibility'], attendanceRows.map((s) => [s.name, s.reg, s.attendance.present ?? '', s.attendance.late ?? '', s.attendance.excused ?? '', s.attendance.absent ?? '', s.attendance.attended ?? '', s.attendance.counted ?? '', s.attendance.pct === null ? '' : trimNumber(s.attendance.pct), eligibilityOf(s.attendance).label])), 'text/csv')
+  const exportSubmissions = () => downloadText(`submissions-${code}.csv`, toCsv(['Assignment', 'Due', 'Max marks', 'Expected', 'Received', 'Late', 'Graded', 'Missing', 'Rate %', 'Average %'], assignments.map((e) => [e.title, e.due?.iso ?? '', e.maxMarks ?? '', e.expected, e.received, e.late, e.graded, e.missing, e.pct === null ? '' : trimNumber(e.pct), e.averagePct === null ? '' : trimNumber(e.averagePct)])), 'text/csv')
+  const exportAssessments = () => downloadText(`assessments-${code}.csv`, toCsv(['Assessment', 'Type', 'Max marks', 'Weight %', 'Marks entered', 'Mean', 'Lowest', 'Highest'], typedAssessments.map((e) => [e.name, e.type, e.maxMarks ?? '', e.weight ?? '', e.entered ?? '', e.mean ?? '', e.min ?? '', e.max ?? ''])), 'text/csv')
+  const exportLedger = () => downloadText(`ledger-${code}.csv`, toCsv(['Student', 'Registration no.', 'Marks entered', 'Weighted total', 'Weight marked', 'Weighted result %', 'Publish status'], ledgerRows.map((s) => [s.name, s.reg, s.performance.entered ?? '', s.performance.total ?? '', s.performance.covered ?? '', s.performance.pct === null ? '' : trimNumber(s.performance.pct), publishOf(s.performance).label])), 'text/csv')
+  const exportCurrent = { attendance: exportAttendance, submissions: exportSubmissions, marks: exportLedger }[tab]
+  const exportReady = (tab === 'attendance' && attReady && attendanceRows.length > 0) || (tab === 'submissions' && subReady && assignments.length > 0) || (tab === 'marks' && perfReady && ledgerRows.length > 0)
 
   const failedReports = [
     { query: attendanceQuery, name: 'attendance' },
@@ -566,29 +678,74 @@ export default function LecturerReports() {
     { query: submissionsQuery, name: 'submissions' },
   ].filter((entry) => entry.query.isError && !isNotReady(entry.query.error))
 
+  const pageSlice = (rows) => rows.slice((Math.min(page, Math.max(1, Math.ceil(rows.length / PAGE_SIZE))) - 1) * PAGE_SIZE, Math.min(page, Math.max(1, Math.ceil(rows.length / PAGE_SIZE))) * PAGE_SIZE)
+
   return (
-    <div className="slpc" aria-label="Academic reports and cohort analytics">
+    <div className="slpc" aria-label="Course academic report and performance ledger">
       <style>{COURSE_STYLES}</style>
       <style>{REPORT_STYLES}</style>
 
       <div className="slpc-stack slpc-gap-lg">
-        <div className="slpr-topbar">
-          <nav className="slpc-trail" aria-label="Breadcrumb">
-            <Link to="/lecturer" className="slpc-trail-link">
-              {renderIcon('home', 16)}
-              Dashboard
-            </Link>
-            <span className="slpc-trail-sep">{renderIcon('chevron_right', 16)}</span>
-            <span className="slpc-trail-current">Academic Reports</span>
+        <div className="slpl-head">
+          <div className="slpl-title-block">
+            <nav className="slpc-trail" aria-label="Breadcrumb">
+              <Link to="/lecturer" className="slpc-trail-link">
+                Lecturer Dashboard
+              </Link>
+              <span className="slpc-trail-sep">{renderIcon('chevron_right', 14)}</span>
+              <Link to="/lecturer/reports" className="slpc-trail-link">
+                Academic Reports
+              </Link>
+              {course && (
+                <>
+                  <span className="slpc-trail-sep">{renderIcon('chevron_right', 14)}</span>
+                  <span className="slpc-trail-current">
+                    {course.course_code}: {course.course_name}
+                  </span>
+                </>
+              )}
+            </nav>
+            <h1 className="slpl-title">Course Academic Report &amp; Performance Ledger</h1>
             {course && (
-              <>
-                <span className="slpc-trail-sep">{renderIcon('chevron_right', 16)}</span>
-                <span className="slpr-crumb-code">
-                  {course.course_code}: {course.course_name}
-                </span>
-              </>
+              <div className="slpl-badges">
+                <span className="slpl-badge is-code">{course.course_code}</span>
+                {info.status && (
+                  <span className={`slpl-badge ${info.status === 'active' ? 'is-ok' : ''}`}>
+                    <i aria-hidden="true" />
+                    {info.status === 'active' ? 'Active course' : sentenceCase(info.status)}
+                  </span>
+                )}
+                {info.credit_hours ? <span className="slpl-badge">{info.credit_hours} Credit Hours</span> : null}
+                {(info.academic_year || info.semester) && <span className="slpl-badge">{cycleOf(info)}</span>}
+              </div>
             )}
-          </nav>
+          </div>
+          {course && (
+            <div className="slpl-actions slpl-noprint">
+              <span className="slpl-sync">
+                {renderIcon('cloud_done', 16)}
+                <span>
+                  Data: <strong>{syncedAt > 0 ? `Synced ${agoText(syncedAt, now)}` : refreshing ? 'Syncing…' : 'Not synced yet'}</strong>
+                </span>
+              </span>
+              <Link to="/lecturer/reports" className="slpl-pill">
+                {renderIcon('apps', 18)}
+                <span>All units</span>
+              </Link>
+              <button type="button" className={`slpl-pill ${refreshing ? 'slpl-spin' : ''}`} onClick={refresh} disabled={refreshing}>
+                {renderIcon('refresh', 18)}
+                <span>{refreshing ? 'Refreshing' : 'Refresh'}</span>
+              </button>
+              <button type="button" className="slpl-pill" onClick={exportCurrent} disabled={!exportReady}>
+                {renderIcon('table_view', 18)}
+                <span>Export CSV</span>
+              </button>
+              <button type="button" className="slpl-pill is-primary" onClick={() => window.print()} title="Opens the print dialog. Choose Save as PDF.">
+                {renderIcon('picture_as_pdf', 18)}
+                <span>PDF Report</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {coursesQuery.isPending && <Skeleton height={160} label="Loading your courses" />}
@@ -597,46 +754,107 @@ export default function LecturerReports() {
 
         {course && (
           <>
-            <div className="slpr-scope" role="group" aria-label="Course">
-              {courses.map((entry) => (
-                <button key={entry.id} type="button" className={`slpr-scope-btn ${entry.id === courseId ? 'is-active' : ''}`} aria-pressed={entry.id === courseId} onClick={() => pickCourse(entry.id)}>
-                  {entry.id === courseId && <i aria-hidden="true" />}
-                  {entry.course_code}: {entry.course_name}
-                </button>
-              ))}
-            </div>
-
-            <section className="slpc-card slpr-hero" aria-label="Course summary">
-              <h1 className="slpr-title">Academic Reports &amp; Cohort Analytics</h1>
-              <div className="slpr-badges">
-                {info.status && (
-                  <span className={`slpr-badge ${info.status === 'active' ? 'is-ok' : ''}`}>
-                    <i aria-hidden="true" />
-                    {info.status === 'active' ? 'Active course' : sentenceCase(info.status)}
-                  </span>
-                )}
-                {info.credit_hours ? <span className="slpr-badge is-warm">{info.credit_hours} Credit Hours</span> : null}
-                {(info.academic_year || info.semester) && (
-                  <span className="slpr-badge">
-                    {[info.academic_year, formatSemester(info.semester)].filter(Boolean).join(' • ')}
-                  </span>
-                )}
+            <section className="slpc-card slpl-filters slpl-noprint" aria-label="Report scope and filters">
+              <div className="slpl-grid">
+                <div className="slpl-field is-c4">
+                  <label className="slpl-label" htmlFor="slpl-course">
+                    Active course scope
+                  </label>
+                  <div className="slpl-select">
+                    <span className="is-lead">{renderIcon('folder_supervised', 20)}</span>
+                    <select id="slpl-course" value={courseId} onChange={(event) => pickCourse(event.target.value)}>
+                      {courseChoices.map((entry) => (
+                        <option key={entry.id} value={entry.id}>
+                          {entry.course_code}: {entry.course_name}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="is-trail">{renderIcon('expand_more', 20)}</span>
+                  </div>
+                </div>
+                <div className="slpl-field is-c3">
+                  <label className="slpl-label" htmlFor="slpl-cycle">
+                    Academic cycle
+                  </label>
+                  <div className="slpl-select">
+                    <span className="is-lead">{renderIcon('event_note', 20)}</span>
+                    <select id="slpl-cycle" value={cycle} onChange={(event) => pickCycle(event.target.value)}>
+                      <option value="all">All cycles</option>
+                      {cycles.map((entry) => (
+                        <option key={entry} value={entry}>
+                          {entry}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="is-trail">{renderIcon('expand_more', 20)}</span>
+                  </div>
+                </div>
+                <div className="slpl-field is-c2">
+                  <label className="slpl-label" htmlFor="slpl-type">
+                    Assessment type
+                  </label>
+                  <div className="slpl-select is-plain">
+                    <select id="slpl-type" value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}>
+                      <option value="all">All Types</option>
+                      {types.map((entry) => (
+                        <option key={entry} value={entry}>
+                          {sentenceCase(entry)}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="is-trail">{renderIcon('unfold_more', 20)}</span>
+                  </div>
+                </div>
+                <div className="slpl-field is-c3">
+                  <label className="slpl-toggle">
+                    <span>
+                      {renderIcon('warning', 20)}
+                      Flag Attendance &lt; {ATTENDANCE_MIN}%
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={flagLow}
+                      onChange={(event) => {
+                        setFlagLow(event.target.checked)
+                        setPage(1)
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
-              <p className="slpc-lead">Course-level analytics for attendance, assignment delivery and weighted assessment results, worked out from the records of the students enrolled in this course.</p>
-              <ul className="slpr-facts" aria-label="Course figures">
-                <li>
-                  Students <strong>{enrolled ?? '—'}</strong>
-                </li>
-                <li>
-                  Assignments <strong>{subReady ? assignments.length : '—'}</strong>
-                </li>
-                <li>
-                  Assessments <strong>{perfReady ? assessments.length : '—'}</strong>
-                </li>
-                <li>
-                  Attendance <strong>{pctText(cohortAttendance)}</strong>
-                </li>
-              </ul>
+              <div className="slpl-find">
+                <label className="slpl-search">
+                  {renderIcon('search', 20)}
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={(event) => {
+                      setSearch(event.target.value)
+                      setPage(1)
+                    }}
+                    placeholder="Search student by name or reg # ..."
+                    aria-label="Search students"
+                  />
+                </label>
+                <div className="slpl-count">
+                  <code aria-label="Students shown">{dataReady ? `${visible.length} / ${students.length}` : '— / —'}</code>
+                  <span>Students in the course ledger</span>
+                  {filtersOn && (
+                    <button
+                      type="button"
+                      className="slpc-btn slpc-btn-soft"
+                      onClick={() => {
+                        setSearch('')
+                        setFlagLow(false)
+                        setTypeFilter('all')
+                        setPage(1)
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+              </div>
             </section>
 
             {allNotReady && (
@@ -656,485 +874,239 @@ export default function LecturerReports() {
 
             {!allNotReady && (
               <>
-                <section className="slpr-cards" aria-label="Report summary">
-                  <div className="slpc-card slpr-card">
-                    <div className="slpr-card-top">
-                      <span className="slpr-eyebrow">Cohort attendance</span>
-                      <span className="slpr-icon">{renderIcon('fact_check', 18)}</span>
-                    </div>
-                    <div className="slpr-big">
-                      <strong aria-label="Cohort attendance">{pctText(cohortAttendance)}</strong>
-                      {attReady && lowAttendance > 0 && <span className="slpr-chip is-risk">{lowAttendance} &lt; {ATTENDANCE_MIN}% limit</span>}
-                    </div>
-                    <div className={`slpr-bar ${cohortAttendance !== null && cohortAttendance < ATTENDANCE_MIN ? 'is-low' : ''}`} aria-hidden="true">
-                      <span style={{ width: `${cohortAttendance ?? 0}%` }} />
-                    </div>
-                    <div className="slpr-foot">
-                      <span>{attReady ? `${sessions.length} ${sessions.length === 1 ? 'session' : 'sessions'} held` : attMissing ? 'Not switched on yet' : '—'}</span>
-                      <span>{enrolled !== null ? `${enrolled} enrolled` : ''}</span>
-                    </div>
-                  </div>
-
-                  <div className="slpc-card slpr-card">
-                    <div className="slpr-card-top">
-                      <span className="slpr-eyebrow">Submission rate</span>
-                      <span className="slpr-icon">{renderIcon('assignment_turned_in', 18)}</span>
-                    </div>
-                    <div className="slpr-big">
-                      <strong aria-label="Submission rate">{pctText(submissionRate)}</strong>
-                      {subReady && expectedTotal > 0 && (
-                        <span>
-                          {receivedTotal}/{expectedTotal}
-                        </span>
-                      )}
-                    </div>
-                    <div className="slpr-bar is-ok" aria-hidden="true">
-                      <span style={{ width: `${submissionRate ?? 0}%` }} />
-                    </div>
-                    <div className="slpr-foot">
-                      <span>{subReady ? `${assignments.length} ${assignments.length === 1 ? 'assignment' : 'assignments'}` : subMissing ? 'Not switched on yet' : '—'}</span>
-                      <span>{subReady ? `${lateTotal} late • ${missingTotal} missing` : ''}</span>
-                    </div>
-                  </div>
-
-                  <div className="slpc-card slpr-card">
-                    <div className="slpr-card-top">
-                      <span className="slpr-eyebrow">Weighted assessment mean</span>
-                      <span className="slpr-icon">{renderIcon('analytics', 18)}</span>
-                    </div>
-                    <div className="slpr-big">
-                      <strong aria-label="Weighted assessment mean">{pctText(mean)}</strong>
-                      {deviation !== null && <span>±{trimNumber(deviation)}% SD</span>}
-                    </div>
-                    <div className="slpr-spark" aria-hidden="true">
-                      {bandCounts.map((band) => (
-                        <span key={band.id} className={band.id === 'f' ? 'is-f' : ''} style={{ height: `${(band.count / bandMax) * 100}%` }} />
-                      ))}
-                    </div>
-                    <div className="slpr-foot">
-                      <span>{perfReady ? (coveredWeight !== null ? `${trimNumber(coveredWeight)}% of the weight marked` : 'Weighted results') : perfMissing ? 'Not switched on yet' : '—'}</span>
-                      <strong className="is-ok">{passing !== null ? `${trimNumber(passing)}% at or above ${PASS_PERCENT}%` : ''}</strong>
-                    </div>
-                  </div>
-
-                  <div className="slpc-card slpr-card">
-                    <div className="slpr-card-top">
-                      <span className="slpr-eyebrow">Needs attention</span>
-                      <span className="slpr-icon">{renderIcon('flag', 18)}</span>
-                    </div>
-                    <div className="slpr-big">
-                      <strong aria-label="Students needing attention">{dataReady ? flagged.length : '—'}</strong>
-                      <span>{flagged.length === 1 ? 'Student' : 'Students'}</span>
-                    </div>
-                    <div className={`slpr-bar ${flagged.length > 0 ? 'is-low' : 'is-ok'}`} aria-hidden="true">
-                      <span style={{ width: `${dataReady && students.length > 0 ? (flagged.length / students.length) * 100 : 0}%` }} />
-                    </div>
-                    <div className="slpr-foot">
-                      <span>{dataReady ? `${lowAttendance} on attendance • ${lowMarks.length} on marks` : '—'}</span>
-                    </div>
-                  </div>
+                <section className="slpl-kpis" aria-label="Report summary">
+                  <Kpi label="Total cohort" icon="group" foot={<><i aria-hidden="true" />{dataReady ? `${students.length} in the report` : '—'}</>}>
+                    <strong aria-label="Total cohort">{enrolled ?? (dataReady ? students.length : '—')}</strong>
+                    <span className="is-primary">Active</span>
+                  </Kpi>
+                  <Kpi label="Avg attendance" icon="co_present" foot={attReady ? `${sessions.length} ${sessions.length === 1 ? 'lecture' : 'lectures'} held to date` : attMissing ? 'Not switched on yet' : '—'}>
+                    <strong aria-label="Cohort attendance">{pctText(cohortAttendance)}</strong>
+                    {attReady && lowAttendance > 0 && (
+                      <span className="is-risk">
+                        {lowAttendance} &lt; {ATTENDANCE_MIN}% limit
+                      </span>
+                    )}
+                  </Kpi>
+                  <Kpi label="Submissions" icon="assignment_turned_in" foot={subReady ? `${pctText(submissionRate)} rate (${assignments.length} ${assignments.length === 1 ? 'assignment' : 'assignments'})` : subMissing ? 'Not switched on yet' : '—'}>
+                    <strong aria-label="Submissions received">{subReady ? receivedTotal : '—'}</strong>
+                    {subReady && <span>/ {expectedTotal}</span>}
+                  </Kpi>
+                  <Kpi label="Grading backlog" icon="pending_actions" alert foot={subReady ? <b>{`${gradedTotal} graded • ${lateTotal} late • ${missingTotal} missing`}</b> : '—'}>
+                    <strong className="is-primary" aria-label="Grading backlog">{subReady ? ungradedTotal : '—'}</strong>
+                    <span>Ungraded</span>
+                  </Kpi>
+                  <Kpi label="Class mark mean" icon="analytics" foot={perfReady ? (median !== null ? `Class median ${trimNumber(median)}%` : 'No marks entered yet') : perfMissing ? 'Not switched on yet' : '—'}>
+                    <strong aria-label="Weighted assessment mean">{pctText(mean)}</strong>
+                    {mean !== null && <span>of weight marked</span>}
+                  </Kpi>
                 </section>
 
-                <section className="slpc-card slpr-tabs" aria-label="Report views">
-                  <div className="slpr-tablist" role="group" aria-label="Report">
+                <div>
+                  <div className="slpl-tabs slpl-noprint" role="group" aria-label="Report views">
                     {TABS.map((entry) => (
-                      <button key={entry.id} type="button" className={`slpr-tab ${tab === entry.id ? 'is-active' : ''}`} aria-pressed={tab === entry.id} onClick={() => { setTab(entry.id); setPage(1) }}>
+                      <button key={entry.id} type="button" className={`slpl-tab ${tab === entry.id ? 'is-active' : ''}`} aria-pressed={tab === entry.id} onClick={() => goTab(entry.id)}>
                         {renderIcon(entry.icon, 18)}
-                        {entry.label}
+                        <span>{entry.short}</span>
+                        <code>{entry.code}</code>
                       </button>
                     ))}
                   </div>
-                  <button type="button" className="slpc-btn slpc-btn-soft" onClick={exportCsv} disabled={!exportReady}>
-                    {renderIcon('table_view', 18)}
-                    Export CSV
-                  </button>
-                </section>
 
-                {showFilters && (
-                  <section className="slpc-card slpr-filters" aria-label="Filter students">
-                    <label className="slpc-search">
-                      {renderIcon('person_search', 18)}
-                      <input
-                        type="search"
-                        value={search}
-                        onChange={(event) => {
-                          setSearch(event.target.value)
-                          setPage(1)
-                        }}
-                        placeholder="Search by name or reg. no."
-                        aria-label="Search students"
-                      />
-                    </label>
-                    <select
-                      className="slpc-select"
-                      value={risk}
-                      onChange={(event) => {
-                        setRisk(event.target.value)
-                        setPage(1)
-                      }}
-                      aria-label="Standing"
-                    >
-                      {RISKS.map((entry) => (
-                        <option key={entry.id} value={entry.id}>
-                          {entry.id === 'risk' ? `Needs attention (${flagged.length})` : entry.label}
-                        </option>
-                      ))}
-                    </select>
-                    <select className="slpc-select" value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Sort students">
-                      {SORTS.map((entry) => (
-                        <option key={entry.id} value={entry.id}>
-                          {entry.label}
-                        </option>
-                      ))}
-                    </select>
-                    <button type="button" className="slpr-reset" aria-label="Clear filters" title="Clear filters" onClick={resetFilters} disabled={!filtersOn}>
-                      {renderIcon('restart_alt', 20)}
-                    </button>
-                  </section>
-                )}
-
-                {tab === 'overview' && (
-                  <div className="slpr-split">
-                    <div className="slpr-col">
-                      <section className="slpc-card slpr-panel" aria-label="Grade distribution">
-                        <div className="slpr-panel-head">
+                  <div className="slpl-canvas">
+                    {tab === 'attendance' && (
+                      <section className="slpl-panel" aria-label="Attendance summary">
+                        <div className="slpl-panel-head">
                           <div>
-                            <h2 className="slpr-h">Cohort grade distribution</h2>
-                            <p className="slpr-sub">Weighted results as a percentage of the weight marked so far{coveredWeight !== null ? ` (${trimNumber(coveredWeight)}%)` : ''}</p>
+                            <h2 className="slpl-h">Cohort Attendance Audit Log</h2>
+                            <p className="slpl-sub">
+                              {attReady ? `Continuous roll validation across ${sessions.length} ${sessions.length === 1 ? 'lecture session' : 'lecture sessions'}${cycleOf(info) !== 'No term set' ? ` (${cycleOf(info)})` : ''}. ` : ''}Minimum attendance: {ATTENDANCE_MIN}%. Excused sessions are not counted.
+                            </p>
                           </div>
-                          <div className="slpr-legend">
-                            <span>
-                              <i aria-hidden="true" />
-                              Pass
-                            </span>
-                            <span>
-                              <i className="is-risk" aria-hidden="true" />
-                              Below {PASS_PERCENT}%
-                            </span>
-                          </div>
+                          <span className="slpl-sorted">
+                            Sorted by:<b>Attendance % (Descending)</b>
+                          </span>
                         </div>
-                        {perfMissing && <Waiting phase="Phase 8">The performance report is not switched on yet.</Waiting>}
-                        {performanceQuery.isPending && <Skeleton height={140} label="Loading the distribution" />}
-                        {perfReady && ranked.length === 0 && <p className="slpc-empty">No marks have been entered yet, so there is no distribution to show.</p>}
-                        {perfReady && ranked.length > 0 && (
+                        {attMissing && <Waiting phase="Phase 8">The attendance report is not switched on yet.</Waiting>}
+                        {attendanceQuery.isPending && <Skeleton height={140} label="Loading attendance" />}
+                        {attReady && students.length === 0 && <p className="slpc-empty">No attendance has been recorded yet.</p>}
+                        {attReady && students.length > 0 && attendanceRows.length === 0 && <p className="slpc-empty">No students match these filters.</p>}
+                        {attendanceRows.length > 0 && (
                           <>
-                            <div className="slpr-hist" role="list" aria-label="Students per band">
-                              {bandCounts.map((band) => (
-                                <div key={band.id} role="listitem" className={`slpr-band is-${band.id}`} aria-label={`${band.label}: ${band.count} students`}>
-                                  <strong>{band.count}</strong>
-                                  <div className="slpr-band-track" aria-hidden="true">
-                                    <div className="slpr-band-fill" style={{ height: `${(band.count / bandMax) * 100}%` }} />
-                                  </div>
-                                  <span className="is-range">{band.label}</span>
-                                  <span>{trimNumber((band.count / ranked.length) * 100)}% of cohort</span>
-                                </div>
-                              ))}
-                            </div>
-                            {lowMarks.length > 0 && (
-                              <div className="slpr-banner" role="status">
-                                <div className="slpr-banner-main">
-                                  {renderIcon('warning', 22)}
-                                  <span>
-                                    <strong>
-                                      {lowMarks.length} {lowMarks.length === 1 ? 'student is' : 'students are'} below {PASS_PERCENT}% of the weight marked so far
-                                    </strong>
-                                    <span>These students may need early academic support.</span>
-                                  </span>
-                                </div>
-                                <button type="button" className="slpc-btn slpc-btn-soft" onClick={() => { setRisk('risk'); setPage(1) }}>
-                                  Show these students
-                                </button>
-                              </div>
-                            )}
+                            <Table
+                              label="Attendance by student"
+                              rowKey={(row) => row.id}
+                              rows={pageSlice(attendanceRows)}
+                              columns={[
+                                { key: 'student', label: 'Student identity', render: (row) => <Person student={row} /> },
+                                { key: 'reg', label: 'Reg. number', render: (row) => <span className="slpl-mono">{row.reg || '—'}</span> },
+                                { key: 'attended', label: `Attended${sessions.length ? ` (${sessions.length})` : ''}`, align: 'center', render: (row) => <span className="slpl-strong">{num(row.attendance.attended)}</span> },
+                                { key: 'missed', label: 'Missed', align: 'center', render: (row) => num(row.attendance.absent) },
+                                { key: 'late', label: 'Late', align: 'center', render: (row) => num(row.attendance.late) },
+                                { key: 'excused', label: 'Excused', align: 'center', render: (row) => num(row.attendance.excused) },
+                                {
+                                  key: 'pct',
+                                  label: 'Calculated %',
+                                  align: 'center',
+                                  render: (row) => <span className={`slpl-pct ${row.attendance.pct !== null && row.attendance.pct < ATTENDANCE_MIN ? 'is-low' : row.attendance.pct !== null ? 'is-high' : ''}`}>{row.attendance.pct === null ? '—' : `${row.attendance.pct.toFixed(1)}%`}</span>,
+                                },
+                                { key: 'status', label: 'Eligibility status', render: (row) => <span className={`slpl-tag is-${eligibilityOf(row.attendance).tone}`}>{eligibilityOf(row.attendance).label}</span> },
+                                {
+                                  key: 'action',
+                                  label: 'Action',
+                                  align: 'end',
+                                  render: (row) => (
+                                    <button type="button" className="slpl-inspect" aria-label={`Inspect ${row.name || 'student'}`} onClick={(event) => openStudent(event, row.id)}>
+                                      Inspect
+                                      {renderIcon('visibility', 16)}
+                                    </button>
+                                  ),
+                                },
+                              ]}
+                            />
+                            <Pager total={attendanceRows.length} page={page} onPage={setPage} noun="students" />
                           </>
                         )}
+                        {attReady && sessions.length > 0 && (
+                          <ul className="slpl-tools" aria-label="Sessions" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+                            {[...sessions].sort((a, b) => (a.date?.iso ?? '').localeCompare(b.date?.iso ?? '')).map((session) => (
+                              <li key={session.key} className={`slpl-tag ${session.pct !== null && session.pct < ATTENDANCE_MIN ? 'is-risk' : 'is-ok'}`} title={session.topic || undefined}>
+                                {fullDay(session.date)} • {session.counted > 0 ? `${session.attended}/${session.counted} (${trimNumber(session.pct)}%)` : 'Not marked'}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </section>
+                    )}
 
-                      <section className="slpc-card slpr-panel" aria-label="Student roster">
-                        <div className="slpr-panel-head">
+                    {tab === 'submissions' && (
+                      <section className="slpl-panel" aria-label="Assignment submissions">
+                        <div className="slpl-panel-head">
                           <div>
-                            <h2 className="slpr-h">Consolidated student roster</h2>
-                            <p className="slpr-sub">{dataReady ? `${filtered.length} of ${students.length} students` : 'Attendance and marks side by side'}</p>
+                            <h2 className="slpl-h">Assignment &amp; Deliverables Registry</h2>
+                            <p className="slpl-sub">Received counts students who handed something in. Missing counts students who handed nothing in after the deadline.</p>
                           </div>
                         </div>
-                        {(attendanceQuery.isPending || performanceQuery.isPending) && <Skeleton height={140} label="Loading the roster" />}
-                        {dataReady && students.length === 0 && <p className="slpc-empty">No student records yet.</p>}
-                        {dataReady && students.length > 0 && filtered.length === 0 && <p className="slpc-empty">No students match these filters.</p>}
-                        {pageRows.length > 0 && (
+                        {subMissing && <Waiting phase="Phase 8">The submissions report is not switched on yet.</Waiting>}
+                        {submissionsQuery.isPending && <Skeleton height={120} label="Loading submissions" />}
+                        {subReady && assignments.length === 0 && <p className="slpc-empty">No assignments have been published for this course yet.</p>}
+                        {subReady && assignments.length > 0 && (
                           <Table
-                            label="Student roster"
-                            rowKey={(row) => row.id}
-                            selectedKey={selected?.id}
-                            rows={pageRows}
+                            label="Assignment submissions"
+                            rowKey={(row) => row.key}
+                            rows={assignments}
                             columns={[
-                              { key: 'student', label: 'Student', render: (row) => <Person student={row} index={filtered.indexOf(row)} /> },
-                              {
-                                key: 'attendance',
-                                label: 'Attendance',
-                                render: (row) =>
-                                  row.attendance && row.attendance.pct !== null ? (
-                                    <span className={`slpr-mono ${row.attendance.pct < ATTENDANCE_MIN ? 'slpr-bad' : ''}`}>
-                                      {row.attendance.counted > 0 ? `${row.attendance.attended}/${row.attendance.counted} • ` : ''}
-                                      {pctText(row.attendance.pct)}
-                                    </span>
-                                  ) : (
-                                    '—'
-                                  ),
-                              },
-                              {
-                                key: 'result',
-                                label: 'Weighted result',
-                                render: (row) =>
-                                  row.performance && row.performance.pct !== null ? (
-                                    <span className="slpr-mono">
-                                      <b>{num(row.performance.total)}</b> / {num(row.performance.covered)} • {pctText(row.performance.pct)}
-                                    </span>
-                                  ) : (
-                                    '—'
-                                  ),
-                              },
-                              { key: 'standing', label: 'Standing', render: (row) => <span className={`slpr-stand is-${row.standing.tone}`}>{row.standing.label}</span> },
-                              {
-                                key: 'actions',
-                                label: 'Actions',
-                                render: (row) => (
-                                  <button type="button" className={`slpr-act ${selected?.id === row.id ? 'is-active' : ''}`} aria-label={`Inspect ${row.name || 'student'}`} onClick={() => setSelectedId(row.id)}>
-                                    {selected?.id === row.id ? 'Viewing' : 'Inspect'}
-                                  </button>
-                                ),
-                              },
+                              { key: 'title', label: 'Assessment artifact', render: (row) => <span className="slpl-who"><span className="slpl-name">{row.title}</span>{row.maxMarks !== null && <span className="slpl-reg">Out of {num(row.maxMarks)}</span>}</span> },
+                              { key: 'due', label: 'Deadline', render: (row) => <span className="slpl-mono">{fullDay(row.due)}</span> },
+                              { key: 'received', label: 'Received', align: 'center', render: (row) => <span className="slpl-strong">{row.received}/{row.expected}</span> },
+                              { key: 'late', label: 'Late', align: 'center', render: (row) => row.late },
+                              { key: 'graded', label: 'Graded', align: 'center', render: (row) => row.graded + row.returned },
+                              { key: 'missing', label: 'Missing', align: 'center', render: (row) => <span className={row.missing > 0 ? 'slpl-bad' : ''}>{row.missing}</span> },
+                              { key: 'average', label: 'Average score', align: 'center', render: (row) => pctText(row.averagePct) },
+                              { key: 'rate', label: 'Submission rate', align: 'end', render: (row) => <span className={`slpl-pct ${row.pct !== null && row.pct < ATTENDANCE_MIN ? 'is-low' : ''}`}>{pctText(row.pct)}</span> },
                             ]}
                           />
                         )}
-                        {filtered.length > PAGE_SIZE && (
-                          <div className="slpr-pager">
-                            <span>
-                              Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of {filtered.length} students
-                            </span>
-                            <span className="slpc-inline">
-                              <button type="button" className="slpc-btn slpc-btn-soft" disabled={safePage <= 1} onClick={() => setPage(safePage - 1)}>
-                                Previous
-                              </button>
-                              <button type="button" className="slpc-btn slpc-btn-soft" disabled={safePage >= pageCount} onClick={() => setPage(safePage + 1)}>
-                                Next
-                              </button>
-                            </span>
-                          </div>
-                        )}
                       </section>
-                    </div>
+                    )}
 
-                    <aside className="slpr-side slpr-sticky" aria-label="Student dossier">
-                      <section className="slpc-card slpr-panel" aria-label="Student dossier inspector">
-                        <div className="slpr-panel-head">
-                          <h2 className="slpr-h">Student dossier</h2>
-                          {selected && rankOf(selected) > 0 && (
-                            <span className="slpr-chip is-warn">
-                              Rank {rankOf(selected)} / {ranked.length}
-                            </span>
+                    {tab === 'marks' && (
+                      <>
+                        <section className="slpl-panel" aria-label="Assessment results">
+                          <div className="slpl-panel-head">
+                            <div>
+                              <h2 className="slpl-h">Assessment &amp; Marks Ledger</h2>
+                              <p className="slpl-sub">Per-assessment statistics. Draft grades stay hidden from students until they are published.{typeFilter !== 'all' ? ` Showing ${sentenceCase(typeFilter)} assessments only; student results below always cover every assessment.` : ''}</p>
+                            </div>
+                            <button type="button" className="slpl-pill slpl-noprint" onClick={exportAssessments} disabled={!perfReady || typedAssessments.length === 0}>
+                              {renderIcon('table_view', 18)}
+                              <span>Export assessments</span>
+                            </button>
+                          </div>
+                          {perfMissing && <Waiting phase="Phase 8">The performance report is not switched on yet.</Waiting>}
+                          {performanceQuery.isPending && <Skeleton height={120} label="Loading assessments" />}
+                          {perfReady && assessments.length === 0 && <p className="slpc-empty">No assessment components have been set up yet.</p>}
+                          {perfReady && assessments.length > 0 && typedAssessments.length === 0 && <p className="slpc-empty">No assessment of this type.</p>}
+                          {perfReady && typedAssessments.length > 0 && (
+                            <Table
+                              label="Assessment results"
+                              rowKey={(row) => row.key}
+                              rows={typedAssessments}
+                              columns={[
+                                { key: 'name', label: 'Assessment', render: (row) => <span className="slpl-who"><span className="slpl-name">{row.name}</span>{row.type ? <span className="slpl-reg">{sentenceCase(row.type)}</span> : null}</span> },
+                                { key: 'weight', label: 'Weight', align: 'center', render: (row) => (row.weight === null ? '—' : `${trimNumber(row.weight)}%`) },
+                                { key: 'max', label: 'Out of', align: 'center', render: (row) => num(row.maxMarks) },
+                                { key: 'entered', label: 'Marks entered', align: 'center', render: (row) => num(row.entered) },
+                                { key: 'mean', label: 'Mean', align: 'center', render: (row) => <span className="slpl-strong">{num(row.mean)}</span> },
+                                { key: 'min', label: 'Lowest', align: 'center', render: (row) => num(row.min) },
+                                { key: 'highest', label: 'Highest', align: 'center', render: (row) => num(row.max) },
+                                { key: 'published', label: 'Publish status', align: 'end', render: (row) => <span className={`slpl-tag ${row.published === true ? 'is-ok' : row.published === false ? 'is-warn' : 'is-none'}`}>{row.published === true ? 'Published' : row.published === false ? 'Draft (hidden)' : '—'}</span> },
+                              ]}
+                            />
                           )}
-                        </div>
-                        {!selected && <p className="slpc-empty">Select a student to see their dossier.</p>}
-                        {selected && (
-                          <div className="slpr-dossier">
-                            <div className="slpr-dossier-who">
-                              <span className="slpr-avatar" aria-hidden="true">
-                                {initials(selected.name)}
-                              </span>
-                              <div style={{ minWidth: 0 }}>
-                                <h3>{selected.name || 'Student'}</h3>
-                                {selected.reg && <span className="slpr-reg">#{selected.reg}</span>}
-                              </div>
-                            </div>
-                            <div className="slpr-ringrow">
-                              <div className="slpr-ring" role="img" aria-label={selected.performance && selected.performance.pct !== null ? `${trimNumber(selected.performance.pct)} percent weighted result` : 'Weighted result not available'}>
-                                <svg viewBox="0 0 36 36" aria-hidden="true">
-                                  <circle cx="18" cy="18" r="15.9155" fill="none" strokeWidth="3.5" className="slpr-ring-track" />
-                                  <circle cx="18" cy="18" r="15.9155" fill="none" strokeWidth="3.5" className={`slpr-ring-fill ${selected.performance && selected.performance.pct !== null && selected.performance.pct < PASS_PERCENT ? 'is-low' : ''}`} strokeDasharray={`${Math.min(100, selected.performance?.pct ?? 0)} 100`} />
-                                </svg>
-                                <span className="slpr-ring-text">{selected.performance && selected.performance.pct !== null ? trimNumber(selected.performance.pct) : '—'}</span>
-                              </div>
-                              <div>
-                                <p className="slpr-eyebrow">Weighted result</p>
-                                <p className="slpr-sub">{selected.performance && selected.performance.pct !== null ? `${num(selected.performance.total)} of ${num(selected.performance.covered)} marked so far` : 'No marks entered yet'}</p>
-                              </div>
-                            </div>
-                            <ul className="slpr-rows" aria-label="Components">
-                              <li className="slpr-row">
-                                <span>
-                                  {renderIcon('done_all', 18)}
-                                  Attendance compliance
-                                </span>
-                                <b>{selected.attendance && selected.attendance.pct !== null ? `${selected.attendance.counted > 0 ? `${selected.attendance.attended} / ${selected.attendance.counted} ` : ''}(${pctText(selected.attendance.pct)})` : '—'}</b>
-                              </li>
-                              {selected.attendance && (
-                                <>
-                                  <li className="slpr-row">
-                                    <span>
-                                      {renderIcon('check_circle', 18)}
-                                      Present • Late
-                                    </span>
-                                    <b>
-                                      {num(selected.attendance.present)} • {num(selected.attendance.late)}
-                                    </b>
-                                  </li>
-                                  <li className="slpr-row">
-                                    <span>
-                                      {renderIcon('event_busy', 18)}
-                                      Absent • Excused
-                                    </span>
-                                    <b>
-                                      {num(selected.attendance.absent)} • {num(selected.attendance.excused)}
-                                    </b>
-                                  </li>
-                                </>
-                              )}
-                            </ul>
-                            <div className={`slpr-callout ${selected.standing.tone === 'risk' ? 'is-risk' : selected.standing.tone === 'warn' ? 'is-warn' : ''}`}>
-                              {renderIcon(selected.standing.flagged ? 'warning' : 'verified', 20)}
-                              <span>
-                                <strong>{selected.standing.label}</strong>
-                                {selected.standing.reason}
-                              </span>
+                        </section>
+
+                        <section className="slpl-panel" aria-label="Student ledger">
+                          <div className="slpl-panel-head">
+                            <div>
+                              <h2 className="slpl-h">Academic Performance Ledger</h2>
+                              <p className="slpl-sub">Weighted result = weighted total as a percentage of the weight marked so far. Students under {PASS_PERCENT}% are flagged.</p>
                             </div>
                           </div>
-                        )}
-                      </section>
-                      <p className="slpr-note">
-                        {renderIcon('security', 16)}
-                        <span>Only the courses you are assigned to appear here, and only their enrolled students.</span>
-                      </p>
-                    </aside>
-                  </div>
-                )}
-
-                {tab === 'attendance' && (
-                  <div className="slpr-col">
-                    <section className="slpc-card slpr-panel" aria-label="Per-session attendance">
-                      <div className="slpr-panel-head">
-                        <div>
-                          <h2 className="slpr-h">Per-session attendance</h2>
-                          <p className="slpr-sub">{attReady ? `${sessions.length} ${sessions.length === 1 ? 'session' : 'sessions'} held` : 'Present and late students out of those counted'}</p>
-                        </div>
-                      </div>
-                      {attMissing && <Waiting phase="Phase 8">The attendance report is not switched on yet.</Waiting>}
-                      {attendanceQuery.isPending && <Skeleton height={120} label="Loading attendance" />}
-                      {attReady && sessions.length === 0 && <p className="slpc-empty">No sessions have been recorded yet.</p>}
-                      {attReady && sessions.length > 0 && (
-                        <ul className="slpr-sessions" aria-label="Sessions">
-                          {sessions.map((session) => (
-                            <li key={session.key} className={`slpr-session ${session.pct !== null && session.pct < ATTENDANCE_MIN ? 'is-low' : ''}`} title={session.topic || undefined}>
-                              <strong>{shortDay(session.date) || 'Session'}</strong>
-                              <b>{session.counted > 0 ? `${session.attended} / ${session.counted}` : '—'}</b>
-                              <span>{session.pct !== null ? `${trimNumber(session.pct)}% present` : 'Not marked'}</span>
-                              <div className="slpr-bar" aria-hidden="true">
-                                <span style={{ width: `${session.pct ?? 0}%` }} />
-                              </div>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </section>
-                    <section className="slpc-card slpr-panel" aria-label="Attendance by student">
-                      <div className="slpr-panel-head">
-                        <div>
-                          <h2 className="slpr-h">Attendance by student</h2>
-                          <p className="slpr-sub">Excused sessions are not counted</p>
-                        </div>
-                      </div>
-                      {attReady && filtered.filter((s) => s.attendance).length === 0 && <p className="slpc-empty">{students.length === 0 ? 'No attendance has been recorded yet.' : 'No students match these filters.'}</p>}
-                      {attReady && filtered.some((s) => s.attendance) && (
-                        <Table
-                          label="Attendance by student"
-                          rowKey={(row) => row.id}
-                          rows={filtered.filter((s) => s.attendance)}
-                          columns={[
-                            { key: 'student', label: 'Student', render: (row) => <Person student={row} index={filtered.indexOf(row)} /> },
-                            { key: 'present', label: 'Present', render: (row) => num(row.attendance.present) },
-                            { key: 'late', label: 'Late', render: (row) => num(row.attendance.late) },
-                            { key: 'excused', label: 'Excused', render: (row) => num(row.attendance.excused) },
-                            { key: 'absent', label: 'Absent', render: (row) => num(row.attendance.absent) },
-                            {
-                              key: 'rate',
-                              label: 'Attendance',
-                              render: (row) => (
-                                <span className={`slpr-mono ${row.attendance.pct !== null && row.attendance.pct < ATTENDANCE_MIN ? 'slpr-bad' : 'slpr-ok'}`}>
-                                  {row.attendance.counted > 0 ? `${row.attendance.attended}/${row.attendance.counted} • ` : ''}
-                                  {pctText(row.attendance.pct)}
-                                </span>
-                              ),
-                            },
-                          ]}
-                        />
-                      )}
-                    </section>
-                  </div>
-                )}
-
-                {tab === 'submissions' && (
-                  <section className="slpc-card slpr-panel" aria-label="Assignment submissions">
-                    <div className="slpr-panel-head">
-                      <div>
-                        <h2 className="slpr-h">Assignment submissions</h2>
-                        <p className="slpr-sub">Received = expected submissions minus missing</p>
-                      </div>
-                    </div>
-                    {subMissing && <Waiting phase="Phase 8">The submissions report is not switched on yet.</Waiting>}
-                    {submissionsQuery.isPending && <Skeleton height={120} label="Loading submissions" />}
-                    {subReady && assignments.length === 0 && <p className="slpc-empty">No assignments have been published for this course yet.</p>}
-                    {subReady && assignments.length > 0 && (
-                      <Table
-                        label="Assignment submissions"
-                        rowKey={(row) => row.key}
-                        rows={assignments}
-                        columns={[
-                          { key: 'title', label: 'Assignment', render: (row) => <span className="slpr-name">{row.title}</span> },
-                          { key: 'due', label: 'Due', render: (row) => fullDay(row.due) },
-                          { key: 'received', label: 'Received', render: (row) => <span className="slpr-mono">{row.received}/{row.expected}</span> },
-                          { key: 'late', label: 'Late', render: (row) => row.late },
-                          { key: 'graded', label: 'Graded', render: (row) => row.graded },
-                          { key: 'missing', label: 'Missing', render: (row) => <span className={row.missing > 0 ? 'slpr-bad' : ''}>{row.missing}</span> },
-                          { key: 'rate', label: 'Rate', render: (row) => <span className="slpr-mono">{pctText(row.pct)}</span> },
-                        ]}
-                      />
+                          {performanceQuery.isPending && <Skeleton height={120} label="Loading the ledger" />}
+                          {perfReady && performanceStudents.length === 0 && <p className="slpc-empty">No student records yet.</p>}
+                          {perfReady && performanceStudents.length > 0 && ledgerRows.length === 0 && <p className="slpc-empty">No students match these filters.</p>}
+                          {ledgerRows.length > 0 && (
+                            <>
+                              <Table
+                                label="Student ledger"
+                                rowKey={(row) => row.id}
+                                rows={pageSlice(ledgerRows)}
+                                columns={[
+                                  { key: 'student', label: 'Student', render: (row) => <Person student={row} /> },
+                                  { key: 'reg', label: 'Reg. number', render: (row) => <span className="slpl-mono">{row.reg || '—'}</span> },
+                                  { key: 'entered', label: 'Marks entered', align: 'center', render: (row) => num(row.performance.entered) },
+                                  { key: 'weighted', label: 'Weighted score', align: 'center', render: (row) => (row.performance.pct === null ? '—' : <span className="slpl-strong">{num(row.performance.total)} / {num(row.performance.covered)}</span>) },
+                                  { key: 'pct', label: 'Result', align: 'center', render: (row) => <span className={`slpl-pct ${row.performance.pct !== null && row.performance.pct < PASS_PERCENT ? 'is-low' : row.performance.pct !== null ? 'is-high' : ''}`}>{pctText(row.performance.pct === null ? null : Math.round(row.performance.pct * 10) / 10)}</span> },
+                                  { key: 'publish', label: 'Publish status', render: (row) => <span className={`slpl-tag is-${publishOf(row.performance).tone}`}>{publishOf(row.performance).label}</span> },
+                                  {
+                                    key: 'action',
+                                    label: 'Action',
+                                    align: 'end',
+                                    render: (row) => (
+                                      <button type="button" className="slpl-inspect" aria-label={`Inspect ${row.name || 'student'}`} onClick={(event) => openStudent(event, row.id)}>
+                                        Inspect
+                                        {renderIcon('visibility', 16)}
+                                      </button>
+                                    ),
+                                  },
+                                ]}
+                              />
+                              <Pager total={ledgerRows.length} page={page} onPage={setPage} noun="students" />
+                            </>
+                          )}
+                        </section>
+                      </>
                     )}
-                  </section>
-                )}
+                  </div>
+                </div>
 
-                {tab === 'marks' && (
-                  <section className="slpc-card slpr-panel" aria-label="Assessment results">
-                    <div className="slpr-panel-head">
-                      <div>
-                        <h2 className="slpr-h">Assessment &amp; marks</h2>
-                        <p className="slpr-sub">{perfReady && coveredWeight !== null ? `${trimNumber(coveredWeight)}% of the course weight has been marked so far` : 'Per-assessment statistics'}</p>
-                      </div>
-                    </div>
-                    {perfMissing && <Waiting phase="Phase 8">The performance report is not switched on yet.</Waiting>}
-                    {performanceQuery.isPending && <Skeleton height={120} label="Loading assessments" />}
-                    {perfReady && assessments.length === 0 && <p className="slpc-empty">No assessment components have been set up yet.</p>}
-                    {perfReady && assessments.length > 0 && (
-                      <Table
-                        label="Assessment results"
-                        rowKey={(row) => row.key}
-                        rows={assessments}
-                        columns={[
-                          { key: 'name', label: 'Assessment', render: (row) => <span className="slpr-name">{row.name}{row.type ? <span className="slpr-reg">{sentenceCase(row.type)}</span> : null}</span> },
-                          { key: 'weight', label: 'Weight', render: (row) => (row.weight === null ? '—' : `${trimNumber(row.weight)}%`) },
-                          { key: 'max', label: 'Out of', render: (row) => num(row.maxMarks) },
-                          { key: 'entered', label: 'Marks entered', render: (row) => num(row.entered) },
-                          { key: 'mean', label: 'Mean', render: (row) => <span className="slpr-mono">{num(row.mean)}</span> },
-                          { key: 'min', label: 'Lowest', render: (row) => <span className="slpr-mono">{num(row.min)}</span> },
-                          { key: 'highest', label: 'Highest', render: (row) => <span className="slpr-mono">{num(row.max)}</span> },
-                        ]}
-                      />
-                    )}
-                  </section>
-                )}
+                <section className="slpl-footer" aria-label="Access note">
+                  <div className="slpl-footer-main">
+                    <span className="slpl-footer-icon">{renderIcon('verified_user', 18)}</span>
+                    <span style={{ minWidth: 0 }}>
+                      <strong>Role-based access: lecturer only</strong>
+                      <code>GET /courses/{'{course_id}'}/reports/{'{attendance,submissions,performance}'}</code>
+                    </span>
+                  </div>
+                  <p>Only the courses you are assigned to appear here, and only their enrolled students.</p>
+                </section>
               </>
             )}
           </>
         )}
       </div>
+
+      {inspected && <StudentDrawer key={inspected.id} courseId={courseId} course={info} student={inspected} onClose={closeStudent} />}
     </div>
   )
 }
